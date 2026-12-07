@@ -358,6 +358,9 @@ containers, networks, volumes, and images. `make integration-test` requires an
 explicit engine selection. Alpha tests still require their documented opt-ins
 even with an engine selected.
 
+Both Make targets build the CLI once per run and share it across test cases.
+Set `DILL_BINARY` to an absolute path to test an existing build instead.
+
 Useful integration-test knobs:
 
 ```

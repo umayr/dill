@@ -34,7 +34,11 @@ install:
 test:
 	go test -tags $(TAGS) ./...
 
-INTEGRATION_TEST = go test -tags "$(TAGS),integration" ./test/integration -count=1 -v $(if $(DILL_TEST_RUN),-run '$(DILL_TEST_RUN)')
+# Reuse one fresh CLI for all fixtures unless the caller supplied a binary.
+ifeq ($(DILL_BINARY),)
+integration-test integration-test-offline: build
+endif
+INTEGRATION_TEST = DILL_BINARY="$${DILL_BINARY:-$(CURDIR)/$(BINARY)}" go test -tags "$(TAGS),integration" ./test/integration -count=1 -v $(if $(DILL_TEST_RUN),-run '$(DILL_TEST_RUN)')
 
 integration-test:
 	@case "$${DILL_TEST_ENGINE:-$${DILL_ENGINE:-}}" in docker|podman) ;; *) echo 'Set DILL_TEST_ENGINE=docker or podman for engine integration tests' >&2; exit 1;; esac
