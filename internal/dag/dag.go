@@ -361,7 +361,13 @@ func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string
 			event("capture", name, err)
 		}
 		if err != nil {
-			order.KeepPrerequisites(name)
+			// A failed capture of an unrecognized name could be a renamed
+			// dependent. Without its service label no removals are safe to order.
+			service := order.DeclaredService(name)
+			if order != nil && service == "" {
+				return errors.Join(errors.Join(errs...), err)
+			}
+			order.KeepPrerequisites(service)
 			errs = append(errs, err)
 			continue
 		}
@@ -404,7 +410,7 @@ func downIntentWithAfter(ctx context.Context, engine DownEngine, intent *orchest
 	var errs []error
 	for _, resource := range intent.Resources {
 		name := resource.Name
-		if err := order.Check(name); err != nil {
+		if err := order.Check(resource.Service); err != nil {
 			errs = append(errs, err)
 			if event != nil {
 				event("retain", name, err)
@@ -419,7 +425,7 @@ func downIntentWithAfter(ctx context.Context, engine DownEngine, intent *orchest
 			event("remove", name, err)
 		}
 		if err != nil {
-			order.KeepPrerequisites(name)
+			order.KeepPrerequisites(resource.Service)
 			errs = append(errs, err)
 		}
 	}

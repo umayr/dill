@@ -63,7 +63,8 @@ func TestDownCapturesBeforeMutationAndReportsPartial(t *testing.T) {
 }
 func TestConfiguredDownUsesDependentFirstOrder(t *testing.T) {
 	cfg := &core.Config{Services: map[string]*core.Service{
-		"a": {ContainerName: "a"}, "b": {ContainerName: "b", DependsOn: []string{"a"}},
+		// The live names still belong to these services after a config rename.
+		"a": {ContainerName: "new-a"}, "b": {ContainerName: "new-b", DependsOn: []string{"a"}},
 	}}
 	for _, failure := range []error{nil, errors.New("busy")} {
 		f := &downFake{fail: failure}

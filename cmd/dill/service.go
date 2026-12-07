@@ -108,7 +108,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 
 	var errs []error
 	for _, name := range names {
-		if err := order.Check(name); err != nil {
+		if err := order.Check(order.DeclaredService(name)); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -125,7 +125,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			var err error
 			id, err = orchestrator.OwnedID(ctx, engine, name, sn, serviceForName(name))
 			if err != nil {
-				order.KeepPrerequisites(name)
+				order.KeepPrerequisites(order.DeclaredService(name))
 				errs = append(errs, err)
 				continue
 			}
@@ -134,7 +134,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			continue
 		}
 		if err := engine.StopService(ctx, id); err != nil && !errors.Is(err, orchestrator.ErrNotFound) {
-			order.KeepPrerequisites(name)
+			order.KeepPrerequisites(order.DeclaredService(name))
 			errs = append(errs, &orchestrator.ResourceError{Operation: "stop", Resource: name, ID: id, Err: err})
 		}
 	}

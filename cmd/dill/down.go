@@ -88,7 +88,7 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 			}
 			var errs []error
 			for _, resource := range intent.Resources {
-				if err := order.Check(resource.Name); err != nil {
+				if err := order.Check(resource.Service); err != nil {
 					errs = append(errs, err)
 					continue
 				}
@@ -96,7 +96,7 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 					printProgress(resource.Service, "stopping")
 				}
 				if err := intent.Remove(ctx, engine, resource); err != nil {
-					order.KeepPrerequisites(resource.Name)
+					order.KeepPrerequisites(resource.Service)
 					errs = append(errs, err)
 				}
 			}
