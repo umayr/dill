@@ -327,6 +327,17 @@ to normal OS scheduling. A broken/full output may prevent any final/diagnostic.
 | `1`  | Operational failure, `plan`/`doctor` detected drift or issues |
 | `2`  | Invalid configuration or usage error (unknown command, bad flag, unknown service, invalid format) |
 
+## Following an ordinary deployment
+
+| If you're debugging… | Start here |
+|---|---|
+| A value that differs from the Pkl source | [`config.Load`](internal/config/loader.go) evaluates and decodes the project; [normalization](internal/config/normalize.go) turns ports and mounts into the values the planner and adapters use. |
+| An unexpected create, recreate, or removal | [`plan.Compute`](internal/plan/plan.go) compares desired services to read-only engine observations. [Port matching](internal/plan/ports.go) accounts for dynamically allocated ports and dual-stack listeners. A remove in the inventory diff does not itself authorize pruning. |
+| A command that planned correctly but acted differently | Start at [`runUpConfig`](cmd/dill/up.go). For ordinary `up`, [`core.Deploy`](core/deploy.go) handles service selection, pulls, replanning, and pruning; [`Graph.Run`](internal/dag/dag.go) executes the dependency-ordered actions. |
+| A behavior specific to one engine | Follow the [engine interface](internal/orchestrator/orchestrator.go) to the [Docker](internal/orchestrator/docker.go) or [Podman](internal/orchestrator/podman.go) adapter. Compare how both create **and inspect** the same setting: the next plan reads it back. |
+
+For a checked deployment, trace the [agent apply path](internal/agentcmd/deployment_apply.go) instead. Ordinary `core.Deploy` does not supply its authorization or recovery guarantees.
+
 ## Testing
 
 Start with `make build test vet validate` with the pinned Pkl on `PATH`. This
@@ -338,7 +349,7 @@ that either adapter works against a live engine.
 For engine behavior, run the same integration suite on each disposable engine:
 
 ```
-DILL_TEST_ENGINE=docker make integration-test
+DILL_TEST_ENGINE=docker DOCKER_HOST=unix:///var/run/docker.sock make integration-test
 DILL_TEST_ENGINE=podman PODMAN_SOCKET=unix:///tmp/podman.sock make integration-test
 ```
 
