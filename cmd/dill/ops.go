@@ -301,6 +301,11 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 	if err != nil {
 		return err
 	}
+	order, err := ordinaryRemovalOrder(opts, st.Config, sn)
+	if err != nil {
+		return err
+	}
+	order.SortResources(intent.Resources)
 	if err := opts.replaceRemovalIntent(intent, "removeStoppedCandidate", nil); err != nil {
 		return err
 	}
@@ -319,8 +324,13 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 	var errs []error
 	for _, resource := range intent.Resources {
 		name, id := resource.Name, resource.ID
+		if err := order.Check(name); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		ok, err := intent.Revalidate(ctx, engine, resource)
 		if err != nil {
+			order.KeepPrerequisites(name)
 			errs = append(errs, err)
 			continue
 		}
@@ -332,10 +342,12 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 			if errors.Is(err, orchestrator.ErrNotFound) {
 				continue
 			}
+			order.KeepPrerequisites(name)
 			errs = append(errs, &orchestrator.ResourceError{Operation: "status", Resource: name, ID: id, Err: err})
 			continue
 		}
 		if cs.State == "running" {
+			order.KeepPrerequisites(name)
 			if !opts.Quiet {
 				if _, err := fmt.Printf("skipping running container %s\n", name); err != nil {
 					errs = append(errs, err)
@@ -354,6 +366,7 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 		}
 		ok, err = intent.Revalidate(ctx, engine, resource)
 		if err != nil {
+			order.KeepPrerequisites(name)
 			errs = append(errs, err)
 			continue
 		}
@@ -361,6 +374,7 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 			continue
 		}
 		if err := engine.RemoveService(ctx, id); err != nil && !errors.Is(err, orchestrator.ErrNotFound) {
+			order.KeepPrerequisites(name)
 			errs = append(errs, &orchestrator.ResourceError{Operation: "remove (resource may be retained)", Resource: name, ID: id, Err: err})
 		}
 	}

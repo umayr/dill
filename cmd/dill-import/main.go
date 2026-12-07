@@ -10,7 +10,8 @@ import (
 	importer "github.com/umayr/dill/internal/import"
 )
 
-const defaultSchema = "package://pkg.ushd.ca/dill@0.5.0#/dill.pkl"
+// Pin the v0.13.1 source module, which supports explicit dependency conditions.
+const defaultSchema = "https://raw.githubusercontent.com/umayr/dill/ee3810814ae90481e4faa47ffcc195b7a9f810bd/dill.pkl"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 

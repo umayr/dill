@@ -146,11 +146,18 @@ func ValidateContainerNames(services map[string]*Service, stack string) error {
 // ValidateGraph checks the entire declared dependency graph before target access.
 // networkMode remains engine-native; managed namespace edges are deferred to #9.
 func ValidateGraph(services map[string]*Service) error {
+	_, err := DependencyOrder(services)
+	return err
+}
+
+// DependencyOrder validates the whole graph and returns services prerequisite-first.
+func DependencyOrder(services map[string]*Service) ([]string, error) {
 	names := make([]string, 0, len(services))
 	for name := range services {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	order := make([]string, 0, len(names))
 	state := make(map[string]uint8, len(names))
 	var visit func(string) error
 	visit = func(name string) error {
@@ -174,12 +181,13 @@ func ValidateGraph(services map[string]*Service) error {
 			}
 		}
 		state[name] = 2
+		order = append(order, name)
 		return nil
 	}
 	for _, name := range names {
 		if err := visit(name); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return order, nil
 }

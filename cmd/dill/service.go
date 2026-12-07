@@ -75,6 +75,11 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 		}
 	}
 
+	order, err := ordinaryRemovalOrder(opts, st.Config, sn)
+	if err != nil {
+		return err
+	}
+	order.SortNames(names)
 	serviceForName := func(name string) string {
 		for _, svc := range services {
 			if st.Config.Services[svc].EffectiveContainerName(sn, svc) == name {
@@ -103,6 +108,10 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 
 	var errs []error
 	for _, name := range names {
+		if err := order.Check(name); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		if opts.DryRun {
 			fmt.Fprintf(opts.output(), "would stop %s\n", name)
 			continue
@@ -116,6 +125,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			var err error
 			id, err = orchestrator.OwnedID(ctx, engine, name, sn, serviceForName(name))
 			if err != nil {
+				order.KeepPrerequisites(name)
 				errs = append(errs, err)
 				continue
 			}
@@ -124,6 +134,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			continue
 		}
 		if err := engine.StopService(ctx, id); err != nil && !errors.Is(err, orchestrator.ErrNotFound) {
+			order.KeepPrerequisites(name)
 			errs = append(errs, &orchestrator.ResourceError{Operation: "stop", Resource: name, ID: id, Err: err})
 		}
 	}

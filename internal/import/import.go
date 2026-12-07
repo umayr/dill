@@ -26,6 +26,8 @@ var serviceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var envName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 type service struct {
+	deps   []dependencyEdge
+	health *importedHealthcheck
 	image  string
 	env    map[string]string
 	ports  []string
@@ -105,7 +107,11 @@ func Convert(r io.Reader, schema string) ([]byte, error) {
 func validateConverted(services map[string]service) error {
 	cfg := &config.DillConfig{Services: make(map[string]*config.Service, len(services))}
 	for name, s := range services {
-		svc := &config.Service{Image: s.image, Environment: s.env}
+		svc := &config.Service{Image: s.image, Environment: s.env, HealthCheck: s.health.runtimeConfig(), Conditions: map[string]config.DependencyCondition{}}
+		for _, edge := range s.deps {
+			svc.DependsOn = append(svc.DependsOn, edge.service)
+			svc.Conditions[edge.service] = edge.condition
+		}
 		for _, p := range s.ports {
 			raw, err := json.Marshal(p)
 			if err != nil {
@@ -193,7 +199,7 @@ func literal(n *yaml.Node, label string) (string, error) {
 }
 func parseService(n *yaml.Node) (service, error) {
 	var s service
-	m, err := mapping(n, "service", "image", "environment", "ports", "volumes")
+	m, err := mapping(n, "service", "image", "environment", "ports", "volumes", "depends_on", "healthcheck", "restart")
 	if err != nil {
 		return s, err
 	}
@@ -203,6 +209,19 @@ func parseService(n *yaml.Node) (service, error) {
 	}
 	if strings.TrimSpace(s.image) == "" {
 		return s, problem(m["image"], "image must not be empty")
+	}
+	// Compose and the Dill schema both default to no restart. Do not silently
+	// change a completion prerequisite into a restarting service.
+	if v := m["restart"]; v != nil && (v.Tag != "!!str" || v.Value != "no") {
+		return s, problem(v, "only restart: no is supported")
+	}
+	s.deps, err = parseDependencies(m["depends_on"])
+	if err != nil {
+		return s, err
+	}
+	s.health, err = parseHealthcheck(m["healthcheck"])
+	if err != nil {
+		return s, err
 	}
 	if e := m["environment"]; e != nil {
 		if e.Kind != yaml.MappingNode {
@@ -352,6 +371,14 @@ func render(schema string, services map[string]service) []byte {
 	for _, name := range names {
 		s := services[name]
 		fmt.Fprintf(&b, "    [%s] {\n      image = %s\n", pklString(name), pklString(s.image))
+		if len(s.deps) > 0 {
+			b.WriteString("      dependsOn = List(\n")
+			for _, edge := range s.deps {
+				fmt.Fprintf(&b, "        new Dependency { service = %s; condition = %s },\n", pklString(edge.service), pklString(string(edge.condition)))
+			}
+			b.WriteString("      )\n")
+		}
+		s.health.render(&b)
 		if len(s.env) > 0 {
 			b.WriteString("      environment {\n")
 			keys := make([]string, 0, len(s.env))

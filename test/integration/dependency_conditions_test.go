@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	importer "github.com/umayr/dill/internal/import"
 )
 
 func TestCompletionDependencyOnRealEngine(t *testing.T) {
@@ -18,17 +20,31 @@ func TestCompletionDependencyOnRealEngine(t *testing.T) {
 	bin := dillBinary(t, root)
 	stack := fmt.Sprintf("dill-dep-%d", time.Now().UnixNano())
 	cfg := filepath.Join(t.TempDir(), "compose.pkl")
+	// Keep the importer offline. Supply engine selection and fixture commands in
+	// a local amendment instead of teaching the importer unrelated Compose fields.
+	converted, err := importer.Convert(strings.NewReader(`services:
+  migration: {image: docker.io/library/busybox:1.36}
+  app:
+    image: docker.io/library/busybox:1.36
+    depends_on: {migration: {condition: service_completed_successfully}}
+`), filepath.Join(root, "dill.pkl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(cfg), "imported.pkl"), converted, 0600); err != nil {
+		t.Fatal(err)
+	}
 	write := func(exit int) {
 		t.Helper()
-		s := fmt.Sprintf(`amends %q
+		s := fmt.Sprintf(`amends "imported.pkl"
 config {
  name = %q
  engine = %q
  services {
- ["migration"] { image = "docker.io/library/busybox:1.36"; command = List("sh", "-c", "exit %d") }
- ["app"] { image = "docker.io/library/busybox:1.36"; command = List("sleep", "300"); dependsOn = List(new Dependency { service = "migration"; condition = "completed" }) }
+ ["migration"] { command = List("sh", "-c", "exit %d") }
+ ["app"] { command = List("sleep", "300") }
  }
-}`, filepath.Join(root, "dill.pkl"), stack, env.engine, exit)
+}`, stack, env.engine, exit)
 		if err := os.WriteFile(cfg, []byte(s), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -55,5 +71,16 @@ config {
 	runDill(t, true, bin, args...)
 	if start() != before {
 		t.Fatal("replayed completed dependency")
+	}
+	// Request the prerequisite first: the dependent must still be removed first.
+	removed := runDill(t, true, bin, "-f", cfg, "down", "migration", "app")
+	rows := strings.Fields(removed)
+	if len(rows) != 4 || rows[0] != "stopping" || rows[1] != "app" || rows[2] != "stopping" || rows[3] != "migration" {
+		t.Fatalf("unexpected removal order: %q", removed)
+	}
+	for _, name := range []string{"app", "migration"} {
+		if _, err := runEngineRaw(t, env.engine, "inspect", stack+"_"+name); err == nil {
+			t.Fatalf("%s still exists", name)
+		}
 	}
 }

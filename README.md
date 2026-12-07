@@ -206,17 +206,19 @@ and [snapshot staging](docs/snapshot-staging.md).
 run `dill import compose compose.yaml > compose.pkl` (or invoke `dill-import`
 directly). Review the generated file before deployment: it may contain
 plaintext environment values. Use `--schema URI` before the input filename to
-select a schema; the default is the published `dill@0.5.0` schema. The importer
+select a schema; the default is the immutable v0.13.1 schema source. For offline evaluation use a local schema supporting `Dependency` (v0.11.0 or later). The importer
 does not fetch schemas, evaluate Pkl, contact an engine, or modify files itself.
 Its output uses the schema's default engine (currently Podman); select the
 appropriate engine before deploying.
 
-The initial importer accepts explicit images, string-valued environment maps,
+The importer translates short-form `depends_on` to explicit `started` edges (not Dill’s readiness-aware string shorthand). Required long-form edges can also wait for an explicit health check or successful completion. Ordinary configured stop and removal attempt selected dependents before their prerequisites. See the [dependency mapping and limits](docs/compose-import-compatibility.md#dependencies).
+
+The importer accepts explicit images, string-valued environment maps,
 quoted published TCP/UDP port mappings, and long-form absolute bind mounts with
 `type`, `source`, `target`, optional `read_only`, and an explicit
 `bind: {create_host_path: false}`. This avoids Compose's default host-directory
 creation, which Dill's bind mounts do not provide. It deliberately rejects
-other fields, including builds, dependency conditions, named volumes,
+other fields, including builds, optional dependencies, restart propagation, named volumes,
 interpolation, aliases and implicit environment values. It does not infer
 Compose networking, volume ownership or host bind-mount safety. Review the
 result, select the correct engine and run `dill validate` and `dill plan`
