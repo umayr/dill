@@ -327,9 +327,15 @@ to normal OS scheduling. A broken/full output may prevent any final/diagnostic.
 | `1`  | Operational failure, `plan`/`doctor` detected drift or issues |
 | `2`  | Invalid configuration or usage error (unknown command, bad flag, unknown service, invalid format) |
 
-## Integration Tests
+## Testing
 
-Dill has opt-in integration tests that exercise the real Docker and Podman APIs:
+Start with `make build test vet validate` with the pinned Pkl on `PATH`. This
+checks the tagged Go build, unit tests, static analysis, and schema examples.
+Use `make integration-test-offline` for CLI subprocess and fixture tests. It
+ignores engine and Alpha qualification opt-ins; a green run is not evidence
+that either adapter works against a live engine.
+
+For engine behavior, run the same integration suite on each disposable engine:
 
 ```
 DILL_TEST_ENGINE=docker make integration-test
@@ -338,10 +344,8 @@ DILL_TEST_ENGINE=podman PODMAN_SOCKET=unix:///tmp/podman.sock make integration-t
 
 Run these against a disposable, isolated engine: the tests create and remove
 containers, networks, volumes, and images. `make integration-test` requires an
-explicit engine selection. `make integration-test-offline` runs the same tagged
-suite without requiring an engine, but real-engine and explicitly qualified
-Alpha tests can skip; its success is not engine qualification. Alpha tests still
-require their documented opt-ins even with an engine selected.
+explicit engine selection. Alpha tests still require their documented opt-ins
+even with an engine selected.
 
 Useful integration-test knobs:
 

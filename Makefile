@@ -34,13 +34,16 @@ install:
 test:
 	go test -tags $(TAGS) ./...
 
+INTEGRATION_TEST = go test -tags "$(TAGS),integration" ./test/integration -count=1 -v $(if $(DILL_TEST_RUN),-run '$(DILL_TEST_RUN)')
+
 integration-test:
 	@case "$${DILL_TEST_ENGINE:-$${DILL_ENGINE:-}}" in docker|podman) ;; *) echo 'Set DILL_TEST_ENGINE=docker or podman for engine integration tests' >&2; exit 1;; esac
-	go test -tags "$(TAGS),integration" ./test/integration -count=1 -v $(if $(DILL_TEST_RUN),-run $(DILL_TEST_RUN),)
+	$(INTEGRATION_TEST)
 
-# Offline integration-tagged tests may skip real-engine and qualification cases.
+# The offline target must not inherit opt-ins for destructive engine fixtures.
 integration-test-offline:
-	go test -tags "$(TAGS),integration" ./test/integration -count=1 -v $(if $(DILL_TEST_RUN),-run $(DILL_TEST_RUN),)
+	DILL_TEST_ENGINE= DILL_ENGINE= DILL_TEST_ALPHA_COORDINATION= DILL_TEST_ALPHA_OPERATIONS= \
+	DILL_TEST_ALPHA_GUARDRAILS= DILL_TEST_ALPHA_SECRETS= $(INTEGRATION_TEST)
 
 vet:
 	go vet -tags $(TAGS) ./...
