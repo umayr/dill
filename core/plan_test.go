@@ -17,7 +17,9 @@ type planSource struct {
 func (s *planSource) InspectConfig(_ context.Context, name string) (*core.LiveConfig, error) {
 	s.calls++
 	if name == "old" {
-		return &core.LiveConfig{}, nil
+		return &core.LiveConfig{SystemLabels: map[string]string{
+			"dill.managed": "true", "dill.stack": "demo", "dill.service": "retired",
+		}}, nil
 	}
 	if s.live == nil {
 		return nil, core.ErrNotFound
