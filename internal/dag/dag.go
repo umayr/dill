@@ -346,9 +346,9 @@ func Down(ctx context.Context, engine DownEngine, stackName string, prog Progres
 }
 
 func DownWithEvents(ctx context.Context, engine DownEngine, stackName string, prog Progress, event DownEvent) error {
-	return DownWithHookEvents(ctx, engine, stackName, prog, nil, event)
+	return DownWithHookEvents(ctx, engine, stackName, nil, prog, nil, event)
 }
-func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string, prog Progress, prepare func(*orchestrator.RemovalIntent) (func() error, error), event DownEvent) error {
+func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string, order *RemovalOrder, prog Progress, prepare func(*orchestrator.RemovalIntent) (func() error, error), event DownEvent) error {
 	names, err := engine.ListStack(ctx, stackName)
 	if err != nil {
 		return fmt.Errorf("listing stack %q: %w", stackName, err)
@@ -361,6 +361,13 @@ func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string
 			event("capture", name, err)
 		}
 		if err != nil {
+			// A failed capture of an unrecognized name could be a renamed
+			// dependent. Without its service label no removals are safe to order.
+			service := order.DeclaredService(name)
+			if order != nil && service == "" {
+				return errors.Join(errors.Join(errs...), err)
+			}
+			order.KeepPrerequisites(service)
 			errs = append(errs, err)
 			continue
 		}
@@ -376,6 +383,7 @@ func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string
 	}
 	// Preserve legacy best-effort independent cleanup while never authorizing a
 	// failed ownership target. All identities are captured before any mutation.
+	order.SortResources(intent.Resources)
 	var after func() error
 	if prepare != nil {
 		if len(errs) > 0 && len(intent.DownHookDigests) > 0 {
@@ -389,23 +397,26 @@ func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string
 			after = nil
 		}
 	}
-	errs = append(errs, downIntentWithAfter(ctx, engine, intent, prog, event, after))
+	errs = append(errs, downIntentWithAfter(ctx, engine, intent, order, prog, event, after))
 	return errors.Join(errs...)
 }
 
 // DownIntent applies only identities captured before the caller confirmed.
 // Network removal retains the existing conservative adapter behavior.
-func DownIntent(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, prog Progress) error {
-	return downIntent(ctx, engine, intent, prog, nil)
+func DownIntent(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, order *RemovalOrder, prog Progress) error {
+	return downIntentWithAfter(ctx, engine, intent, order, prog, nil, nil)
 }
-
-func downIntent(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, prog Progress, event DownEvent) error {
-	return downIntentWithAfter(ctx, engine, intent, prog, event, nil)
-}
-func downIntentWithAfter(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, prog Progress, event DownEvent, after func() error) error {
+func downIntentWithAfter(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, order *RemovalOrder, prog Progress, event DownEvent, after func() error) error {
 	var errs []error
 	for _, resource := range intent.Resources {
 		name := resource.Name
+		if err := order.Check(resource.Service); err != nil {
+			errs = append(errs, err)
+			if event != nil {
+				event("retain", name, err)
+			}
+			continue
+		}
 		if prog != nil {
 			prog(name, "removing")
 		}
@@ -414,6 +425,7 @@ func downIntentWithAfter(ctx context.Context, engine DownEngine, intent *orchest
 			event("remove", name, err)
 		}
 		if err != nil {
+			order.KeepPrerequisites(resource.Service)
 			errs = append(errs, err)
 		}
 	}

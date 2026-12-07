@@ -1,25 +1,33 @@
 # Compose importer compatibility gaps
 
-The importer is deliberately fail-closed; it does not currently translate
-`depends_on` or named volumes, even where a startup or mount field looks
-similar. It does not inspect images, engines, or the target environment. See the
-[Compose specification](https://compose-spec.github.io/compose-spec/spec.html)
-for the source semantics. No unsupported field is silently discarded.
+The importer is offline and fail-closed. It does not inspect images, engines or
+the target environment. See the [Compose specification](https://compose-spec.github.io/compose-spec/spec.html)
+for source semantics.
 
 ## Dependencies
 
-Compose short-form `depends_on` means `service_started` and requires dependent
-services to be removed before their dependencies; long form also supports
-health, successful completion, optional dependencies, and explicit restart
-propagation. Dill's `dependsOn` orders startup and waits for its readiness
-check (`internal/dag/dag.go`), but `down` obtains stack containers and removes
-them without the declared dependency graph (`cmd/dill/down.go`,
-`internal/dag/dag.go`). Therefore even short syntax is not a complete lifecycle
-mapping. Enabling it requires dependency-aware reverse removal across the
-relevant Dill operations and tests for both engines, plus an explicit contract
-for readiness, failures, partial selection, and restart propagation. Until
-then, remove and manage dependencies explicitly only after reviewing the
-operational consequences; do not assume a generated equivalent exists.
+| Compose `depends_on` | Generated Dill condition |
+|---|---|
+| Short list, or long form with `service_started` | `started`, even if the prerequisite declares a health check |
+| `service_healthy` | `healthy`; requires an enabled, explicit health check in the project |
+| `service_completed_successfully` | `completed`; requires a non-restarting service and a known zero exit |
+
+Only required edges without restart propagation are supported. Long entries must
+specify a condition; `required: true` and `restart: false` are accepted.
+Optional edges, restart propagation, missing services, cycles and duplicate edges
+are errors, not approximations. The importer accepts an explicit healthcheck
+`test` (shell string, `CMD` arguments, or one `CMD-SHELL` command), optional
+positive `interval`, `timeout`, `start_period` and positive decimal `retries`.
+It cannot verify image-only probes. Service-level restart may be omitted or
+explicitly `"no"`. These are ordinary service edges, not lifecycle jobs or a new
+checked remote execution contract.
+
+With a valid project, ordinary `down`, `teardown`, `rm` and `stop` use
+dependent-first order among targeted containers. Naming services never adds
+unselected services to the removal. A failed dependent blocks its selected
+prerequisites; unrelated branches may still be cleaned up. There are no known
+edges for undeclared inventory or for label-only cleanup without a project.
+Immutable-ID ownership checks, confirmation and data retention still apply.
 
 ## Named volumes
 

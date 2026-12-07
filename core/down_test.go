@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/umayr/dill/core"
@@ -60,6 +61,25 @@ func TestDownCapturesBeforeMutationAndReportsPartial(t *testing.T) {
 		t.Fatalf("events %#v", result.Events)
 	}
 }
+func TestConfiguredDownUsesDependentFirstOrder(t *testing.T) {
+	cfg := &core.Config{Services: map[string]*core.Service{
+		// The live names still belong to these services after a config rename.
+		"a": {ContainerName: "new-a"}, "b": {ContainerName: "new-b", DependsOn: []string{"a"}},
+	}}
+	for _, failure := range []error{nil, errors.New("busy")} {
+		f := &downFake{fail: failure}
+		_, err := core.DownWithConfig(context.Background(), f, "stack", cfg, nil)
+		if !errors.Is(err, failure) {
+			t.Fatalf("failure=%v err=%v", failure, err)
+		}
+		removedB := slices.Index(f.calls, "remove:b-id")
+		stoppedA := slices.Index(f.calls, "stop:a-id")
+		if removedB < 0 || (failure == nil && stoppedA <= removedB) || (failure != nil && stoppedA >= 0) {
+			t.Fatalf("failure=%v calls=%v", failure, f.calls)
+		}
+	}
+}
+
 func TestDownCancellationAndEmptyStack(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &downFake{cancel: cancel}

@@ -47,6 +47,9 @@ func TestConvertAndEvaluate(t *testing.T) {
 	input := `services:
   web:
     image: nginx:alpine
+    depends_on:
+      seed: {condition: service_completed_successfully, restart: false}
+      worker: {condition: service_healthy, required: true}
     environment:
       Z: "slash\\(not_interpolation)"
       A: "some value"
@@ -60,6 +63,11 @@ func TestConvertAndEvaluate(t *testing.T) {
         bind: {create_host_path: false}
   worker:
     image: busybox
+    depends_on: [seed]
+    healthcheck: {test: [CMD, echo, ok], interval: 2s, timeout: 1s, start_period: 3s, retries: 2}
+  seed:
+    image: busybox
+    restart: "no"
 `
 	out, err := Convert(strings.NewReader(input), schema)
 	if err != nil {
@@ -80,6 +88,11 @@ func TestConvertAndEvaluate(t *testing.T) {
 	var result struct {
 		Config struct {
 			Services map[string]struct {
+				DependsOn   []struct{ Service, Condition string } `json:"dependsOn"`
+				Healthcheck *struct {
+					Test    []string
+					Retries int
+				} `json:"healthcheck"`
 				Image       string            `json:"image"`
 				Environment map[string]string `json:"environment"`
 				Ports       []string          `json:"ports"`
@@ -96,6 +109,10 @@ func TestConvertAndEvaluate(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := result.Config.Services["web"]
+	worker := result.Config.Services["worker"]
+	if len(s.DependsOn) != 2 || s.DependsOn[0].Service != "seed" || s.DependsOn[0].Condition != "completed" || s.DependsOn[1].Service != "worker" || s.DependsOn[1].Condition != "healthy" || len(worker.DependsOn) != 1 || worker.DependsOn[0].Condition != "started" || worker.Healthcheck == nil || strings.Join(worker.Healthcheck.Test, " ") != "CMD echo ok" || worker.Healthcheck.Retries != 2 {
+		t.Fatalf("incorrect translated dependencies or healthcheck: web=%+v worker=%+v", s, worker)
+	}
 	if s.Image != "nginx:alpine" || s.Environment["A"] != "some value" || s.Environment["Z"] != `slash\(not_interpolation)` || len(s.Ports) != 1 || len(s.Volumes) != 1 || s.Volumes[0].Source != "/tmp/source" || !s.Volumes[0].ReadOnly {
 		t.Fatalf("wrong config: %+v", s)
 	}
@@ -103,29 +120,35 @@ func TestConvertAndEvaluate(t *testing.T) {
 
 func TestRejectUnsupportedAndAmbiguous(t *testing.T) {
 	for name, input := range map[string]string{
-		"unknown root":           "services: {}\nnetworks: {}\n",
-		"build":                  "services:\n  a:\n    image: nginx\n    build: .\n",
-		"duplicate":              "services:\n  a:\n    image: a\n    image: b\n",
-		"alias":                  "services:\n  a: &x\n    image: nginx\n  b: *x\n",
-		"interpolation":          "services:\n  a:\n    image: ${IMAGE}\n",
-		"env inherited":          "services:\n  a:\n    image: nginx\n    environment:\n      PASSWORD:\n",
-		"numeric env":            "services:\n  a:\n    image: nginx\n    environment:\n      NUM: 4\n",
-		"named volume":           "services:\n  a:\n    image: nginx\n    volumes: ['db:/data']\n",
-		"relative bind":          "services:\n  a:\n    image: nginx\n    volumes:\n      - {type: bind, source: ./local, target: /data, bind: {create_host_path: false}}\n",
-		"implicit bind creation": "services:\n  a:\n    image: nginx\n    volumes:\n      - {type: bind, source: /tmp/a, target: /data}\n",
-		"bind creation enabled":  "services:\n  a:\n    image: nginx\n    volumes:\n      - {type: bind, source: /tmp/a, target: /data, bind: {create_host_path: true}}\n",
-		"dependency":             "services:\n  a:\n    image: nginx\n    depends_on: [b]\n  b:\n    image: redis\n",
-		"dependency started":     "services: {a: {image: nginx, depends_on: {b: {condition: service_started}}}, b: {image: redis}}",
-		"dependency healthy":     "services: {a: {image: nginx, depends_on: {b: {condition: service_healthy}}}, b: {image: redis}}",
-		"dependency optional":    "services: {a: {image: nginx, depends_on: {b: {required: false}}}, b: {image: redis}}",
-		"dependency restart":     "services: {a: {image: nginx, depends_on: {b: {restart: true}}}, b: {image: redis}}",
-		"named volume long":      "services: {a: {image: nginx, volumes: [{type: volume, source: db, target: /data}]}}\nvolumes: {db: {}}",
-		"external volume":        "services: {a: {image: nginx, volumes: ['db:/data']}}\nvolumes: {db: {external: true}}",
-		"unknown nested bind":    "services: {a: {image: nginx, volumes: [{type: bind, source: /tmp/a, target: /data, bind: {create_host_path: false, propagation: shared}}]}}",
-		"unknown root extension": "services: {a: {image: nginx}}\nx-secret_value: value",
-		"unquoted port":          "services:\n  a:\n    image: nginx\n    ports: [80]\n",
-		"dynamic port":           "services:\n  a:\n    image: nginx\n    ports: ['80']\n",
-		"multiple documents":     "services: {a: {image: nginx}}\n---\nservices: {b: {image: redis}}\n",
+		"unknown root":             "services: {}\nnetworks: {}\n",
+		"build":                    "services:\n  a:\n    image: nginx\n    build: .\n",
+		"duplicate":                "services:\n  a:\n    image: a\n    image: b\n",
+		"alias":                    "services:\n  a: &x\n    image: nginx\n  b: *x\n",
+		"interpolation":            "services:\n  a:\n    image: ${IMAGE}\n",
+		"env inherited":            "services:\n  a:\n    image: nginx\n    environment:\n      PASSWORD:\n",
+		"numeric env":              "services:\n  a:\n    image: nginx\n    environment:\n      NUM: 4\n",
+		"named volume":             "services:\n  a:\n    image: nginx\n    volumes: ['db:/data']\n",
+		"relative bind":            "services:\n  a:\n    image: nginx\n    volumes:\n      - {type: bind, source: ./local, target: /data, bind: {create_host_path: false}}\n",
+		"implicit bind creation":   "services:\n  a:\n    image: nginx\n    volumes:\n      - {type: bind, source: /tmp/a, target: /data}\n",
+		"bind creation enabled":    "services:\n  a:\n    image: nginx\n    volumes:\n      - {type: bind, source: /tmp/a, target: /data, bind: {create_host_path: true}}\n",
+		"dependency cycle":         "services: {a: {image: nginx, depends_on: [b]}, b: {image: redis, depends_on: [a]}}",
+		"missing dependency":       "services: {a: {image: nginx, depends_on: [missing]}}",
+		"duplicate edge":           "services: {a: {image: nginx, depends_on: [b,b]}, b: {image: redis}}",
+		"unknown condition":        "services: {a: {image: nginx, depends_on: {b: {condition: alive}}}, b: {image: redis}}",
+		"disabled probe":           "services: {a: {image: nginx, healthcheck: {test: [NONE]}}}",
+		"unsupported check option": "services: {a: {image: nginx, healthcheck: {test: echo, start_interval: 1s}}}",
+		"restarting completion":    "services: {a: {image: nginx, depends_on: {b: {condition: service_completed_successfully}}}, b: {image: redis, restart: always}}",
+		"missing condition":        "services: {a: {image: nginx, depends_on: {b: {}}}, b: {image: redis}}",
+		"dependency healthy":       "services: {a: {image: nginx, depends_on: {b: {condition: service_healthy}}}, b: {image: redis}}",
+		"dependency optional":      "services: {a: {image: nginx, depends_on: {b: {condition: service_started, required: false}}}, b: {image: redis}}",
+		"dependency restart":       "services: {a: {image: nginx, depends_on: {b: {condition: service_started, restart: true}}}, b: {image: redis}}",
+		"named volume long":        "services: {a: {image: nginx, volumes: [{type: volume, source: db, target: /data}]}}\nvolumes: {db: {}}",
+		"external volume":          "services: {a: {image: nginx, volumes: ['db:/data']}}\nvolumes: {db: {external: true}}",
+		"unknown nested bind":      "services: {a: {image: nginx, volumes: [{type: bind, source: /tmp/a, target: /data, bind: {create_host_path: false, propagation: shared}}]}}",
+		"unknown root extension":   "services: {a: {image: nginx}}\nx-secret_value: value",
+		"unquoted port":            "services:\n  a:\n    image: nginx\n    ports: [80]\n",
+		"dynamic port":             "services:\n  a:\n    image: nginx\n    ports: ['80']\n",
+		"multiple documents":       "services: {a: {image: nginx}}\n---\nservices: {b: {image: redis}}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			out, err := Convert(strings.NewReader(input), "dill.pkl")
