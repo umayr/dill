@@ -41,10 +41,7 @@ func (g *Graph) validateCapturedIDs(ctx context.Context, engine orchestrator.Eng
 		if !ok {
 			return ErrCapturedSelectionChanged
 		}
-		name := n.svc.ContainerName
-		if name == "" {
-			name = stack + "_" + n.name
-		}
+		name := n.svc.EffectiveContainerName(stack, n.name)
 		live, err := engine.InspectConfig(ctx, name)
 		if expected == "" {
 			if !errors.Is(err, orchestrator.ErrNotFound) {

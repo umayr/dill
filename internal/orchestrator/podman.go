@@ -250,10 +250,7 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 		s.Privileged = &yes
 	}
 
-	containerName := svc.ContainerName
-	if containerName == "" {
-		containerName = stackName + "_" + name
-	}
+	containerName := svc.EffectiveContainerName(stackName, name)
 	s.Name = containerName
 
 	s.Labels = map[string]string{

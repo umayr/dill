@@ -374,10 +374,7 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 		labels[k] = v
 	}
 
-	containerName := svc.ContainerName
-	if containerName == "" {
-		containerName = stackName + "_" + name
-	}
+	containerName := svc.EffectiveContainerName(stackName, name)
 
 	containerCfg := &container.Config{
 		Image:        image,

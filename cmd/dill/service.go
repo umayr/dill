@@ -60,7 +60,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			return err
 		}
 		for _, svc := range services {
-			names = append(names, serviceContainerName(sn, svc, cfg.Services[svc]))
+			names = append(names, cfg.Services[svc].EffectiveContainerName(sn, svc))
 		}
 	} else {
 		names, err = engine.ListStack(ctx, sn)
@@ -77,7 +77,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 
 	serviceForName := func(name string) string {
 		for _, svc := range services {
-			if serviceContainerName(sn, svc, st.Config.Services[svc]) == name {
+			if st.Config.Services[svc].EffectiveContainerName(sn, svc) == name {
 				return svc
 			}
 		}
@@ -201,7 +201,7 @@ func runDirectStart(ctx context.Context, opts commandOptions, args []string, res
 			if !ok || id == "" {
 				return errNamedCaptureUnavailable
 			}
-			ids[serviceContainerName(stack, service, svc)] = id
+			ids[svc.EffectiveContainerName(stack, service)] = id
 		}
 	} else {
 		ids, err = orchestrator.DirectStartIDs(ctx, engine, stack, selected, len(fs.Args()) == 0)
@@ -221,10 +221,7 @@ func runDirectStart(ctx context.Context, opts commandOptions, args []string, res
 			// subset restart mutation set. Preserve explicitly requested names.
 			requested := map[string]string{}
 			for _, service := range fs.Args() {
-				container := cfg.Services[service].ContainerName
-				if container == "" {
-					container = stack + "_" + service
-				}
+				container := cfg.Services[service].EffectiveContainerName(stack, service)
 				requested[container] = ids[container]
 			}
 			ids = requested

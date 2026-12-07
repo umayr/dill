@@ -130,7 +130,7 @@ func (c *operationCoordination) prepare(ctx context.Context, opts commandOptions
 		if name == "up" && pull != "never" && !(pull == "" && svc.PullPolicy == "never") {
 			return usageError{"qualified up requires prepared images and pull policy never"}
 		}
-		container := serviceContainerName(stack, service, svc)
+		container := svc.EffectiveContainerName(stack, service)
 		containers[container] = true
 		resources = append(resources, coordination.ResourceInput{Kind: "container", Name: container, Action: "reconcile"})
 		mounts, err := svc.NormalizedVolumes()
@@ -223,7 +223,7 @@ func (c *operationCoordination) prepare(ctx context.Context, opts commandOptions
 		return orchestrator.ErrDisposableUnavailable
 	}
 	for service, svc := range cfg.Services {
-		container := serviceContainerName(stack, service, svc)
+		container := svc.EffectiveContainerName(stack, service)
 		live, err := engine.InspectConfig(ctx, container)
 		if errors.Is(err, orchestrator.ErrNotFound) {
 			if inventory != nil {
@@ -406,7 +406,7 @@ func (e *coordinatedEngine) StartService(ctx context.Context, name string, svc *
 	if err := e.active(); err != nil {
 		return "", err
 	}
-	if stack != e.stack || svc == nil || !e.containers[serviceContainerName(stack, name, svc)] || svc.NetworkMode != "" {
+	if stack != e.stack || svc == nil || !e.containers[svc.EffectiveContainerName(stack, name)] || svc.NetworkMode != "" {
 		return "", errors.New("service is outside qualified inventory")
 	}
 	mounts, err := svc.NormalizedVolumes()

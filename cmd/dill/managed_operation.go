@@ -94,7 +94,7 @@ func managedReceipt(ctx context.Context, s *operationState) ([]operation.Managed
 	}
 	rows := []operation.ManagedResource{{Kind: "network", Name: stack, ID: networks[0].ID}}
 	for service, svc := range s.config.Services {
-		name := serviceContainerName(stack, service, svc)
+		name := svc.EffectiveContainerName(stack, service)
 		live, err := c.guard.InspectConfig(ctx, name)
 		if err != nil || live == nil || !names[name] || orchestrator.CheckOwnership(name, stack, service, live) != nil || !live.NetworksKnown || len(live.Networks) != 1 || live.Networks[0] != stack {
 			return nil, errNamedMismatch

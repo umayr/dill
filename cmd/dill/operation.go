@@ -432,7 +432,7 @@ func preflightOperationOwnership(ctx context.Context, opts commandOptions, cfg *
 	stack := resolveStackNameWithOptions(cfg, opts)
 	expected := map[string]string{}
 	for service, svc := range cfg.Services {
-		expected[serviceContainerName(stack, service, svc)] = service
+		expected[svc.EffectiveContainerName(stack, service)] = service
 	}
 	listed, err := engine.ListStack(ctx, stack)
 	if err != nil {
@@ -472,7 +472,7 @@ func recordOperationRemovalIntent(ctx context.Context, opts commandOptions, cfg 
 	if len(services) > 0 {
 		names = nil
 		for _, service := range services {
-			names = append(names, serviceContainerName(opts.StackName, service, cfg.Services[service]))
+			names = append(names, cfg.Services[service].EffectiveContainerName(opts.StackName, service))
 		}
 	}
 	sort.Strings(names)

@@ -43,10 +43,7 @@ func brokerMembership(cfg *config.DillConfig, stack string, listed []string) (ma
 		if svc == nil {
 			return nil, brokersecret.ErrUnavailable
 		}
-		name := svc.ContainerName
-		if name == "" {
-			name = stack + "_" + service
-		}
+		name := svc.EffectiveContainerName(stack, service)
 		if _, dup := desired[name]; dup {
 			return nil, brokersecret.ErrUnavailable
 		}

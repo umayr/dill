@@ -77,7 +77,7 @@ func (n *namedInventory) completeMode(ctx context.Context, engine orchestrator.E
 		if svc == nil {
 			return bad
 		}
-		name := serviceContainerName(n.stack, service, svc)
+		name := svc.EffectiveContainerName(n.stack, service)
 		live, found := n.containers[name]
 		if !found || listed[name] != (live != nil) {
 			return bad

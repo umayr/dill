@@ -46,6 +46,8 @@ type LiveConfig = orchestrator.LiveConfig
 var ErrNotFound = orchestrator.ErrNotFound
 
 // PlanSource is the read-only capability required to compute a plan.
+// InspectConfig must return current ownership labels for each existing container,
+// including orphan candidates: ListStack alone does not prove ownership.
 type PlanSource = plan.Source
 
 // Plan, Change, FieldDiff and ChangeKind describe the shared CLI plan.

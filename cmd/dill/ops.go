@@ -271,7 +271,7 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 	if len(args) > 0 {
 		cfg := st.Config
 		for _, name := range args {
-			names = append(names, serviceContainerName(sn, name, cfg.Services[name]))
+			names = append(names, cfg.Services[name].EffectiveContainerName(sn, name))
 		}
 	} else {
 		names, err = engine.ListStack(ctx, sn)
@@ -290,7 +290,7 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 	for _, name := range names {
 		service := ""
 		for _, svc := range args {
-			if serviceContainerName(sn, svc, st.Config.Services[svc]) == name {
+			if st.Config.Services[svc].EffectiveContainerName(sn, svc) == name {
 				service = svc
 				break
 			}
@@ -395,7 +395,7 @@ func runWait(ctx context.Context, opts commandOptions, args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
 	for name, svc := range services {
-		containerName := serviceContainerName(sn, name, svc)
+		containerName := svc.EffectiveContainerName(sn, name)
 		for {
 			ready, err := engine.IsReady(ctx, containerName, svc.HealthCheck != nil)
 			if err != nil {
@@ -444,7 +444,7 @@ func runPort(ctx context.Context, opts commandOptions, args []string) error {
 		return err
 	}
 	defer engine.Close()
-	cs, err := engine.ServiceStatus(ctx, serviceContainerName(sn, service, cfg.Services[service]))
+	cs, err := engine.ServiceStatus(ctx, cfg.Services[service].EffectiveContainerName(sn, service))
 	if err != nil {
 		return err
 	}

@@ -301,13 +301,6 @@ func selectServices(all map[string]*config.Service, names []string, includeDeps 
 	return out, nil
 }
 
-func serviceContainerName(stackName, service string, svc *config.Service) string {
-	if svc != nil && svc.ContainerName != "" {
-		return svc.ContainerName
-	}
-	return stackName + "_" + service
-}
-
 func derivedStackName(configFile string) string {
 	abs, err := filepath.Abs(configFile)
 	if err != nil {
