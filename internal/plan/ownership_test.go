@@ -15,6 +15,7 @@ type ownershipEngine struct {
 	inspectErr   error
 	inspected    string
 	imageLookups int
+	listed       []string
 }
 
 func (e *ownershipEngine) InspectConfig(_ context.Context, name string) (*orchestrator.LiveConfig, error) {
@@ -27,7 +28,30 @@ func (e *ownershipEngine) LocalImageID(context.Context, string) (string, error) 
 	return "", nil
 }
 
-func (e *ownershipEngine) ListStack(context.Context, string) ([]string, error) { return nil, nil }
+func (e *ownershipEngine) ListStack(context.Context, string) ([]string, error) { return e.listed, nil }
+
+func TestComputeRechecksOrphanOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		stack string
+		owned bool
+	}{
+		{"app", true}, {"replacement", false},
+	} {
+		t.Run(tc.stack, func(t *testing.T) {
+			e := &ownershipEngine{listed: []string{"old-name"}, live: &orchestrator.LiveConfig{
+				SystemLabels: map[string]string{"dill.managed": "true", "dill.stack": tc.stack, "dill.service": "retired"},
+			}}
+			p, err := Compute(context.Background(), &config.DillConfig{}, e, "app")
+			if tc.owned {
+				if err != nil || len(p.Changes) != 1 || p.Changes[0].Kind != KindRemove || p.Changes[0].Service != "old-name" {
+					t.Fatalf("owned orphan: plan=%+v err=%v", p, err)
+				}
+			} else if p != nil || !errors.Is(err, orchestrator.ErrOwnershipConflict) {
+				t.Fatalf("foreign replacement: plan=%+v err=%v", p, err)
+			}
+		})
+	}
+}
 
 func TestComputeChecksOwnership(t *testing.T) {
 	for _, customName := range []string{"", "shared-web"} {
