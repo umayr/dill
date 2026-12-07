@@ -111,10 +111,7 @@ func DirectStartIDs(ctx context.Context, e Engine, stack string, services map[st
 		ids[name] = live.ID
 	}
 	for service, svc := range services {
-		name := svc.ContainerName
-		if name == "" {
-			name = stack + "_" + service
-		}
+		name := svc.EffectiveContainerName(stack, service)
 		live, err := e.InspectConfig(ctx, name)
 		if err != nil || live == nil || live.ID == "" || CheckOwnership(name, stack, service, live) != nil {
 			return fail()

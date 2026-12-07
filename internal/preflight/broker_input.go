@@ -28,10 +28,7 @@ func BrokerConfigInput(cfg *config.DillConfig, stack string, flags EffectiveFlag
 		if err != nil {
 			return Input{}, brokersecret.ErrUnavailable
 		}
-		container := svc.ContainerName
-		if container == "" {
-			container = stack + "_" + name
-		}
+		container := svc.EffectiveContainerName(stack, name)
 		v.Services = append(v.Services, ServiceInput{Name: name, ContainerName: container, DesiredConfigHash: hash, DependsOn: append([]string(nil), svc.DependsOn...), EffectivePullPolicy: "never", PreparedImageID: image})
 	}
 	normalized, err := v.normalizedMode(true)

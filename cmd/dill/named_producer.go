@@ -76,7 +76,7 @@ func produceCapture(ctx context.Context, inv preflight.Invocation, cfg *config.D
 	case "down":
 		targets := make([]orchestrator.RemovalTarget, 0, len(cfg.Services))
 		for service, svc := range cfg.Services {
-			targets = append(targets, orchestrator.RemovalTarget{Name: serviceContainerName(inv.Stack, service, svc), Service: service})
+			targets = append(targets, orchestrator.RemovalTarget{Name: svc.EffectiveContainerName(inv.Stack, service), Service: service})
 		}
 		capture.removal, err = orchestrator.CaptureRemovalIntent(ctx, snapshot, inv.Stack, targets)
 		if err != nil {
@@ -89,7 +89,7 @@ func produceCapture(ctx context.Context, inv preflight.Invocation, cfg *config.D
 	selection := preflight.Selection{LogicalContract: preflight.Version, Target: target, Stack: inv.Stack, Operation: inv.Operation, InputDigest: inputDigest, StateScope: scope, Resources: []preflight.Resource{}, Facts: preflight.Facts{Containers: []preflight.ContainerFact{}, Volumes: []preflight.VolumeFact{}}}
 	ensuredVolumes := map[string]bool{}
 	for service, svc := range cfg.Services {
-		name := serviceContainerName(inv.Stack, service, svc)
+		name := svc.EffectiveContainerName(inv.Stack, service)
 		live, ok := n.containers[name]
 		if !ok {
 			return nil, zero, bad

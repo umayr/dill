@@ -182,10 +182,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return err
 				}
 			}
-			containerName := n.svc.ContainerName
-			if containerName == "" {
-				containerName = stackName + "_" + n.name
-			}
+			containerName := n.svc.EffectiveContainerName(stackName, n.name)
 
 			emit := func(status string) {
 				if prog != nil {

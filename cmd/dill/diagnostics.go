@@ -147,7 +147,7 @@ func runDiagnostics(ctx context.Context, opts commandOptions, args []string) err
 	sort.Strings(names)
 	for i, n := range names {
 		r := row{Name: n, State: "unknown"}
-		name := serviceContainerName(stack, n, cfg.Services[n])
+		name := cfg.Services[n].EffectiveContainerName(stack, n)
 		if !available {
 			report.Services = append(report.Services, r)
 			continue

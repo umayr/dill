@@ -32,10 +32,7 @@ func ComputeBroker(ctx context.Context, cfg *config.DillConfig, e Source, stack 
 	}
 	// Check every known desired workload before reusing protected live facts.
 	for name, svc := range cfg.Services {
-		container := svc.ContainerName
-		if container == "" {
-			container = stack + "_" + name
-		}
+		container := svc.EffectiveContainerName(stack, name)
 		live, inspectErr := e.InspectConfig(ctx, container)
 		if isNotFound(inspectErr) {
 			continue
@@ -55,10 +52,7 @@ func ComputeBroker(ctx context.Context, cfg *config.DillConfig, e Source, stack 
 			continue
 		}
 		svc := cfg.Services[ch.Service]
-		name := svc.ContainerName
-		if name == "" {
-			name = stack + "_" + ch.Service
-		}
+		name := svc.EffectiveContainerName(stack, ch.Service)
 		live, err := e.InspectConfig(ctx, name)
 		if err != nil || live == nil {
 			return nil, brokersecret.ErrUnavailable

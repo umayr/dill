@@ -91,7 +91,7 @@ func newPodmanEngine(ctx context.Context) (orchestrator.Engine, error) {
 // ownedServiceID resolves the configured name, verifies labels, and binds the
 // subprocess to the inspected immutable ID rather than a reusable name.
 func ownedServiceID(ctx context.Context, engine orchestrator.Engine, stack, service string, svc *config.Service) (string, error) {
-	name := serviceContainerName(stack, service, svc)
+	name := svc.EffectiveContainerName(stack, service)
 	id, err := orchestrator.OwnedID(ctx, engine, name, stack, service)
 	if err != nil {
 		return "", err

@@ -194,10 +194,7 @@ func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, sta
 	var changes []Change
 	desiredContainers := make(map[string]bool, len(cfg.Services))
 	for name, svc := range cfg.Services {
-		cn := svc.ContainerName
-		if cn == "" {
-			cn = stackName + "_" + name
-		}
+		cn := svc.EffectiveContainerName(stackName, name)
 		// Even an unselected service is never an orphan.
 		desiredContainers[cn] = true
 		if selected != nil && !selected[name] {

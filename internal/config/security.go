@@ -112,6 +112,15 @@ func ValidateRuntime(cfg *DillConfig) error {
 	return ValidateGraph(cfg.Services)
 }
 
+// EffectiveContainerName returns the engine name after applying the stack override.
+// Callers without an explicit service definition use the same default.
+func (svc *Service) EffectiveContainerName(stack, service string) string {
+	if svc != nil && svc.ContainerName != "" {
+		return svc.ContainerName
+	}
+	return stack + "_" + service
+}
+
 // ValidateContainerNames checks names after stack-name overrides are resolved.
 func ValidateContainerNames(services map[string]*Service, stack string) error {
 	names := make([]string, 0, len(services))
@@ -125,10 +134,7 @@ func ValidateContainerNames(services map[string]*Service, stack string) error {
 		if svc == nil {
 			return fmt.Errorf("service %q is nil", name)
 		}
-		container := svc.ContainerName
-		if container == "" {
-			container = stack + "_" + name
-		}
+		container := svc.EffectiveContainerName(stack, name)
 		if previous, exists := used[container]; exists {
 			return fmt.Errorf("service %q containerName %q conflicts with service %q", name, container, previous)
 		}

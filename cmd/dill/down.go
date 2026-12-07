@@ -55,7 +55,7 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 		}
 		targets := make([]orchestrator.RemovalTarget, 0, len(args))
 		for _, svc := range args {
-			targets = append(targets, orchestrator.RemovalTarget{Name: serviceContainerName(sn, svc, cfg.Services[svc]), Service: svc})
+			targets = append(targets, orchestrator.RemovalTarget{Name: cfg.Services[svc].EffectiveContainerName(sn, svc), Service: svc})
 		}
 		intent, err := orchestrator.CaptureRemovalIntent(ctx, engine, sn, targets)
 		if err != nil {
