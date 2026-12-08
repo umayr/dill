@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -45,6 +46,7 @@ type PullSink interface {
 type MakePullSink func(service string) PullSink
 
 type node struct {
+	launchedID                string // published by close(launched) after creation/inspection
 	name                      string
 	svc                       *config.Service
 	deps                      []*node
@@ -57,10 +59,13 @@ type node struct {
 }
 
 // Graph is a validated dependency graph of services.
+func (g *Graph) PinNamespaceOwners(ids map[string]string) { g.namespaceOwners = ids }
+
 type Graph struct {
-	nodes  []*node
-	index  map[string]*node
-	before func(context.Context, string, Action) error
+	namespaceOwners map[string]string
+	nodes           []*node
+	index           map[string]*node
+	before          func(context.Context, string, Action) error
 }
 
 // Build constructs a Graph from the services map.
@@ -84,6 +89,9 @@ func Build(services map[string]*config.Service) (*Graph, error) {
 
 	// Second pass: wire dependencies.
 	for _, n := range g.nodes {
+		if owner := n.svc.NetworkOwner; owner != "" && (!slices.Contains(n.svc.DependsOn, owner) || g.index[owner] == nil || n.svc.Policies[owner].Optional) {
+			return nil, fmt.Errorf("service %q: network owner is required; --no-deps cannot bypass it", n.name)
+		}
 		for _, dep := range n.svc.DependsOn {
 			d, ok := g.index[dep]
 			if !ok {
@@ -234,9 +242,36 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return fmt.Errorf("service %q: inspect returned an empty container ID", n.name)
 				}
 				containerID = live.ID
+				if bound := g.namespaceOwners[n.name]; bound != "" && bound != containerID {
+					return fmt.Errorf("network owner %q changed during replacement; retained", n.name)
+				}
 				if capturedIDs != nil && containerID != capturedIDs[n.name] {
 					return ErrCapturedSelectionChanged
 				}
+			}
+
+			desired := n.svc
+			if owner := n.svc.NetworkOwner; owner != "" {
+				parent := g.index[owner]
+				ownerID, err := orchestrator.OwnedID(egCtx, engine, parent.svc.EffectiveContainerName(stackName, owner), stackName, owner)
+				if err != nil {
+					return err
+				}
+				if ownerID == "" || parent.launchedID != ownerID {
+					return fmt.Errorf("network owner %s changed before consumer %s", owner, n.name)
+				}
+				if actions[n.name] != ActionCreate && actions[n.name] != ActionRecreate {
+					live, err := engine.InspectConfig(egCtx, containerID)
+					if err != nil {
+						return err
+					}
+					if live.NetworkMode != "container:"+ownerID {
+						return fmt.Errorf("service %q: stale network owner; reconcile with up", n.name)
+					}
+				}
+				cp := *n.svc
+				cp.NamespaceID = ownerID
+				desired = &cp
 			}
 
 			switch actions[n.name] {
@@ -251,6 +286,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 						if n.waitReady {
 							return fmt.Errorf("dependency %q already exited before readiness", n.name)
 						}
+						n.launchedID = containerID
 						close(n.launched)
 						return waitSuccessfulExit(egCtx, engine, containerID, n)
 					}
@@ -284,7 +320,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
 				emit("recreating")
-				id, err := engine.StartService(egCtx, n.name, n.svc, stackName)
+				id, err := engine.StartService(egCtx, n.name, desired, stackName)
 				if err != nil {
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
@@ -298,7 +334,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
 				emit("creating")
-				id, err := engine.StartService(egCtx, n.name, n.svc, stackName)
+				id, err := engine.StartService(egCtx, n.name, desired, stackName)
 				if err != nil {
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
@@ -308,6 +344,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 				containerID = id
 			}
 
+			n.launchedID = containerID
 			close(n.launched)
 			if n.waitCompletion && !n.waitReady {
 				return waitSuccessfulExit(egCtx, engine, containerID, n)

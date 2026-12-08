@@ -62,6 +62,7 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 		Labels        map[string]string
 		Entrypoint    []string `json:",omitempty"`
 		Command       []string
+		NetworkOwner  string `json:",omitempty"`
 		NetworkMode   string
 		HealthCheck   *HealthCheck
 		User          string
@@ -84,6 +85,7 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 		Labels:        svc.Labels,
 		Entrypoint:    svc.Entrypoint,
 		Command:       svc.Command,
+		NetworkOwner:  svc.NetworkOwner,
 		NetworkMode:   svc.NetworkMode,
 		HealthCheck:   svc.HealthCheck,
 		User:          svc.User,

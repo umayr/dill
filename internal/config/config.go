@@ -37,6 +37,8 @@ type Service struct {
 	Conditions     map[string]DependencyCondition `json:"-"`
 	DependsOn      []string                       `json:"dependsOn"`
 	Command        []string                       `json:"command"`
+	NetworkOwner   string                         `json:"networkOwner,omitempty"`
+	NamespaceID    string                         `json:"-"` // runtime-only inspected owner ID; not part of source or hash
 	NetworkMode    string                         `json:"networkMode"`
 	HealthCheck    *HealthCheck                   `json:"healthcheck"`
 	User           string                         `json:"user"`
