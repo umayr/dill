@@ -106,6 +106,9 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 		}
 		if !o.NoDeps {
 			for _, dep := range s.DependsOn {
+				if cfg.Services[dep] == nil && s.Policies[dep].Optional {
+					continue
+				}
 				if err := add(dep); err != nil {
 					return err
 				}
@@ -237,6 +240,18 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			}
 		}
 	}
+	chosen := map[string]bool{}
+	for n := range selected {
+		chosen[n] = true
+	}
+	for i, ch := range p.Changes {
+		if chosen[ch.Service] && o.ForceRecreate && ch.Kind == plan.KindNoop {
+			p.Changes[i].Kind = plan.KindRecreate
+		}
+	}
+	if err := plan.PropagateReplacements(p, cfg.Services, chosen); err != nil {
+		return err
+	}
 	filtered := &plan.Plan{Volumes: p.Volumes, Changes: make([]plan.Change, 0, len(p.Changes))}
 	for _, ch := range p.Changes {
 		if ch.Kind == plan.KindRemove {
@@ -246,9 +261,6 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			continue
 		}
 		if _, ok := selected[ch.Service]; ok {
-			if o.ForceRecreate && ch.Kind == plan.KindNoop {
-				ch.Kind = plan.KindRecreate
-			}
 			filtered.Changes = append(filtered.Changes, ch)
 		}
 	}
@@ -277,6 +289,8 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	actions := make(map[string]dag.Action, len(selected))
 	for _, ch := range filtered.Changes {
 		switch ch.Kind {
+		case plan.KindRestart:
+			actions[ch.Service] = dag.ActionRestart
 		case plan.KindCreate:
 			actions[ch.Service] = dag.ActionCreate
 		case plan.KindRecreate:
@@ -294,13 +308,13 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	sort.Strings(ordered)
 	for _, n := range ordered {
 		a := actions[n]
-		if a == dag.ActionNoop {
+		if a == dag.ActionNoop || a == dag.ActionRestart {
 			continue
 		}
 		post = append(post, config.MatchedJobs(selected[n].Hooks, "afterUp", hookChange(a))...)
 	}
 	graph.BeforeAction(func(c context.Context, n string, a dag.Action) error {
-		if a == dag.ActionNoop {
+		if a == dag.ActionNoop || a == dag.ActionRestart {
 			return nil
 		}
 		return before.run(c, config.MatchedJobs(selected[n].Hooks, "beforeUp", hookChange(a)))

@@ -81,6 +81,8 @@ typealias DependencyCondition = "started" | "healthy" | "completed"
 class Dependency {
   service: String
   condition: DependencyCondition
+  required: Boolean = true
+  onReplace: "none" | "restart" | "recreate" = "none"
 }
 
 class Service {

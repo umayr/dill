@@ -36,7 +36,7 @@ func Render(p *Plan, w io.Writer) error {
 	for _, v := range p.Volumes {
 		fmt.Fprintf(w, "%s volume %s\n", v.Action, v.Name)
 	}
-	var creates, recreates, removes, noops int
+	var creates, recreates, restarts, removes, noops int
 
 	for _, ch := range p.Changes {
 		switch ch.Kind {
@@ -44,6 +44,12 @@ func Render(p *Plan, w io.Writer) error {
 			creates++
 			fmt.Fprintf(w, "  %s %-20s will be created\n",
 				colour("+", ansiGreen), ch.Service)
+		case KindRestart:
+			restarts++
+			fmt.Fprintf(w, "  ~ %-20s will be restarted\n", ch.Service)
+			for _, d := range ch.Diffs {
+				renderDiff(w, d, 16, colour)
+			}
 		case KindRecreate:
 			recreates++
 			fmt.Fprintf(w, "  %s %-20s will be recreated\n",
@@ -70,6 +76,9 @@ func Render(p *Plan, w io.Writer) error {
 		fmt.Fprintf(w, "  hook %s %s: %s\n", step.Phase, step.Job, strings.Join(step.Services, ", "))
 	}
 	fmt.Fprintln(w)
+	if restarts > 0 {
+		fmt.Fprintf(w, "Restart: %d.\n", restarts)
+	}
 	fmt.Fprintf(w, "Plan: %d to create, %d to recreate, %d to remove, %d unchanged.\n",
 		creates, recreates, removes, noops)
 	return output.err
@@ -121,6 +130,7 @@ func RenderJSON(p *Plan, w io.Writer) error {
 	type summary struct {
 		Create   int `json:"create"`
 		Recreate int `json:"recreate"`
+		Restart  int `json:"restart,omitempty"`
 		Remove   int `json:"remove"`
 		Noop     int `json:"noop"`
 	}
@@ -136,6 +146,8 @@ func RenderJSON(p *Plan, w io.Writer) error {
 		switch ch.Kind {
 		case KindCreate:
 			s.Create++
+		case KindRestart:
+			s.Restart++
 		case KindRecreate:
 			s.Recreate++
 		case KindRemove:

@@ -22,6 +22,7 @@ const (
 	ActionCreate   Action = iota // container does not exist; create fresh
 	ActionRecreate               // container exists but config changed; stop+remove+create
 	ActionNoop                   // container exists, config matches, already running; ensure it stays up
+	ActionRestart                // stop then start the same owned ID
 	ActionStart                  // container exists and is stopped; start it (used by start/restart)
 )
 
@@ -47,6 +48,9 @@ type node struct {
 	name                      string
 	svc                       *config.Service
 	deps                      []*node
+	missingOptional           []string
+	softTarget                bool
+	failed                    chan struct{}
 	launched, completed       chan struct{}
 	waitCompletion, waitReady bool
 	done                      chan struct{} // closed once the container is confirmed UP
@@ -72,7 +76,7 @@ func Build(services map[string]*config.Service) (*Graph, error) {
 		n := &node{
 			name: name,
 			svc:  svc,
-			done: make(chan struct{}), launched: make(chan struct{}), completed: make(chan struct{}),
+			done: make(chan struct{}), failed: make(chan struct{}), launched: make(chan struct{}), completed: make(chan struct{}),
 		}
 		g.nodes = append(g.nodes, n)
 		g.index[name] = n
@@ -83,7 +87,14 @@ func Build(services map[string]*config.Service) (*Graph, error) {
 		for _, dep := range n.svc.DependsOn {
 			d, ok := g.index[dep]
 			if !ok {
+				if n.svc.Policies[dep].Optional {
+					n.missingOptional = append(n.missingOptional, dep)
+					continue
+				}
 				return nil, fmt.Errorf("service %q depends on %q which is not defined", n.name, dep)
+			}
+			if n.svc.Policies[dep].Optional {
+				d.softTarget = true
 			}
 			switch n.svc.Conditions[dep] {
 			case config.Completed:
@@ -145,13 +156,17 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 	var failures []error
 
 	eg, egCtx := errgroup.WithContext(ctx)
-	recordFailure := func(run func() error) func() error {
+	recordFailure := func(n *node, run func() error) func() error {
 		return func() error {
 			err := run()
 			if err != nil {
 				mu.Lock()
 				failures = append(failures, err)
 				mu.Unlock()
+				if errors.Is(err, orchestrator.ErrConditionFailed) && (n.softTarget || errors.Is(err, errBlockedBySoftFailure)) {
+					close(n.failed)
+					return nil // reported below, but do not cancel successful independent work
+				}
 			}
 			return err
 		}
@@ -159,7 +174,10 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 
 	for _, n := range g.nodes {
 		n := n
-		eg.Go(recordFailure(func() error {
+		eg.Go(recordFailure(n, func() error {
+			for _, dep := range n.missingOptional {
+				logger.Warn("optional dependency absent", "service", n.name, "dependency", dep)
+			}
 			// Wait for all dependencies to be UP.
 			for _, dep := range n.deps {
 				gate := dep.done
@@ -170,6 +188,17 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					gate = dep.completed
 				}
 				select {
+				case <-dep.failed:
+					// A started edge remains satisfied even when the service later fails its health/exit gate.
+					select {
+					case <-gate:
+						break
+					default:
+						if !n.svc.Policies[dep.name].Optional {
+							return fmt.Errorf("%w: %w: %s blocked by %s", orchestrator.ErrConditionFailed, errBlockedBySoftFailure, n.name, dep.name)
+						}
+						logger.Warn("optional dependency condition failed", "service", n.name, "dependency", dep.name)
+					}
 				case <-gate:
 					logger.Debug("dependency ready", "service", n.name, "dep", dep.name)
 				case <-egCtx.Done():
@@ -193,7 +222,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 			// Recheck before acting and bind mutations to the inspected ID, so a
 			// replacement container cannot be targeted by reusing the same name.
 			containerID := containerName
-			if action := actions[n.name]; action == ActionNoop || action == ActionStart || action == ActionRecreate {
+			if action := actions[n.name]; action == ActionNoop || action == ActionStart || action == ActionRestart || action == ActionRecreate {
 				live, err := engine.InspectConfig(egCtx, containerName)
 				if err != nil {
 					return fmt.Errorf("service %q: inspect before reconciliation: %w", n.name, err)
@@ -231,6 +260,12 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return &orchestrator.ResourceError{Operation: "start service " + n.name, Resource: containerName, ID: containerID, Err: err}
 				}
 
+			case ActionRestart:
+				emit("restarting")
+				if err := engine.StopService(egCtx, containerID); err != nil {
+					return fmt.Errorf("stop for restart %s: %w", n.name, err)
+				}
+				fallthrough
 			case ActionStart:
 				emit("starting")
 				if err := engine.StartExisting(egCtx, containerID); err != nil {
@@ -327,8 +362,13 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 		failures = append(failures, teardown(teardownCtx, engine, started, nil))
 		return errors.Join(failures...)
 	}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("partial deployment (successful services retained): %w", err)
+	}
 	return nil
 }
+
+var errBlockedBySoftFailure = errors.New("required dependency condition failed")
 
 // Down queries the engine for all containers in the stack and stops + removes them.
 // It does not require the config file — it relies solely on the dill.stack label.

@@ -22,6 +22,7 @@ const (
 	KindRecreate                   // container exists but config differs
 	KindRemove                     // container exists but not in desired config
 	KindNoop                       // container exists and config matches
+	KindRestart                    // restart same owned container after dependency replacement
 )
 
 func (k ChangeKind) MarshalJSON() ([]byte, error) {
@@ -30,6 +31,8 @@ func (k ChangeKind) MarshalJSON() ([]byte, error) {
 		return []byte(`"create"`), nil
 	case KindRecreate:
 		return []byte(`"recreate"`), nil
+	case KindRestart:
+		return []byte(`"restart"`), nil
 	case KindRemove:
 		return []byte(`"remove"`), nil
 	default:

@@ -447,7 +447,7 @@ func (p *PodmanEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 	}
 	if data.State == nil || !data.State.Running {
 		if data.State != nil && data.State.ExitCode != 0 && data.RestartCount > 0 {
-			return false, fmt.Errorf("container %s is crash-looping (exit %d, %d restart(s))",
+			return false, fmt.Errorf("%w: container %s is crash-looping (exit %d, %d restart(s))", ErrConditionFailed,
 				name, data.State.ExitCode, data.RestartCount)
 		}
 		return false, nil
@@ -457,7 +457,7 @@ func (p *PodmanEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 			return false, nil
 		}
 		if data.State.Health.Status == "unhealthy" {
-			return false, fmt.Errorf("container %s is unhealthy", name)
+			return false, fmt.Errorf("%w: container %s is unhealthy", ErrConditionFailed, name)
 		}
 		return data.State.Health.Status == "healthy", nil
 	}

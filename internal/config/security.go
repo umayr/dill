@@ -42,6 +42,9 @@ func ValidateRuntime(cfg *DillConfig) error {
 		for dep, cond := range svc.Conditions {
 			d := cfg.Services[dep]
 			if d == nil {
+				if svc.Policies[dep].Optional {
+					continue
+				}
 				return fmt.Errorf("dependency %q not found", dep)
 			}
 			switch cond {
@@ -171,6 +174,9 @@ func DependencyOrder(services map[string]*Service) ([]string, error) {
 		state[name] = 1
 		for i, dep := range svc.DependsOn {
 			if _, ok := services[dep]; !ok {
+				if svc.Policies[dep].Optional {
+					continue
+				}
 				return fmt.Errorf("service %q dependsOn[%d]: %q is not defined", name, i, dep)
 			}
 			if state[dep] == 1 {

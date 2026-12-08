@@ -472,7 +472,7 @@ func (d *DockerEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 	if !info.State.Running {
 		// Crash-loop detection: exited non-zero and already restarted at least once.
 		if info.State.ExitCode != 0 && info.RestartCount > 0 {
-			return false, fmt.Errorf("container %s is crash-looping (exit %d, %d restart(s))",
+			return false, fmt.Errorf("%w: container %s is crash-looping (exit %d, %d restart(s))", ErrConditionFailed,
 				name, info.State.ExitCode, info.RestartCount)
 		}
 		return false, nil
@@ -482,7 +482,7 @@ func (d *DockerEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 			return false, nil
 		}
 		if info.State.Health.Status == "unhealthy" {
-			return false, fmt.Errorf("container %s is unhealthy", name)
+			return false, fmt.Errorf("%w: container %s is unhealthy", ErrConditionFailed, name)
 		}
 		return info.State.Health.Status == "healthy", nil
 	}

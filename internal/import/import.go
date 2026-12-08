@@ -117,6 +117,12 @@ func validateConverted(services map[string]service, declarations map[string]conf
 		for _, edge := range s.deps {
 			svc.DependsOn = append(svc.DependsOn, edge.service)
 			svc.Conditions[edge.service] = edge.condition
+			if edge.policy != (config.DependencyPolicy{}) {
+				if svc.Policies == nil {
+					svc.Policies = map[string]config.DependencyPolicy{}
+				}
+				svc.Policies[edge.service] = edge.policy
+			}
 		}
 		for _, p := range s.ports {
 			raw, err := json.Marshal(p)
@@ -392,7 +398,14 @@ func render(schema string, services map[string]service, declarations map[string]
 		if len(s.deps) > 0 {
 			b.WriteString("      dependsOn = List(\n")
 			for _, edge := range s.deps {
-				fmt.Fprintf(&b, "        new Dependency { service = %s; condition = %s },\n", pklString(edge.service), pklString(string(edge.condition)))
+				fmt.Fprintf(&b, "        new Dependency { service = %s; condition = %s", pklString(edge.service), pklString(string(edge.condition)))
+				if edge.policy.Optional {
+					b.WriteString("; required = false")
+				}
+				if edge.policy.OnReplace != "" {
+					fmt.Fprintf(&b, "; onReplace = %s", pklString(edge.policy.OnReplace))
+				}
+				b.WriteString(" },\n")
 			}
 			b.WriteString("      )\n")
 		}

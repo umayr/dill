@@ -145,7 +145,8 @@ func load(ctx context.Context, path string, applyLock bool) (result *DillConfig,
 		return nil, &InvalidError{Err: fmt.Errorf("parsing pkl output: %w", err)}
 	}
 	for name, conds := range conditions {
-		cfg.Services[name].Conditions = conds
+		cfg.Services[name].Conditions = conds.conditions
+		cfg.Services[name].Policies = conds.policies
 	}
 	if err := validateDecodedShape(r["config"], &cfg); err != nil {
 		return nil, &InvalidError{Err: err}

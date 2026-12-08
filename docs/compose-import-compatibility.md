@@ -12,10 +12,7 @@ for source semantics.
 | `service_healthy` | `healthy`; requires an enabled, explicit health check in the project |
 | `service_completed_successfully` | `completed`; requires a non-restarting service and a known zero exit |
 
-Only required edges without restart propagation are supported. Long entries must
-specify a condition; `required: true` and `restart: false` are accepted.
-Optional edges, restart propagation, missing services, cycles and duplicate edges
-are errors, not approximations. The importer accepts an explicit healthcheck
+Long entries must specify a condition. `required: false` emits an optional edge. A missing optional prerequisite warns; an observed failing application condition releases the optional consumer but `up` returns a partial failure. Ownership, inspection and global deadlines remain hard failures. Cycles (including optional edges) and duplicate edges are errors. Compose `restart: true` also applies to explicit lifecycle commands, not just a replacement in `up`; that broader mapping is rejected. The importer accepts an explicit healthcheck
 `test` (shell string, `CMD` arguments, or one `CMD-SHELL` command), optional
 positive `interval`, `timeout`, `start_period` and positive decimal `retries`.
 It cannot verify image-only probes. Completion prerequisites must still use restart policy `"no"`. These are ordinary service edges, not lifecycle jobs or a new
