@@ -79,8 +79,14 @@ func TestNetworkOwnerRealEngine(t *testing.T) {
 		t.Fatalf("full replacement: %v %s", err, out)
 	}
 	newOwner := inode("vpn")
-	if newOwner == old {
-		t.Fatalf("owner namespace inode did not change: %s", old)
+	// Once every old participant has gone, Linux may reuse its namespace
+	// inode. Compare concurrent namespaces and the engine's immutable binding,
+	// not inode numbers across destruction.
+	newID := inspect("vpn", "{{.Id}}")
+	for _, name := range []string{"web", "worker"} {
+		if mode := inspect(name, "{{.HostConfig.NetworkMode}}"); mode != "container:"+newID {
+			t.Fatalf("%s bound to %q, not replacement %s", name, mode, newID)
+		}
 	}
 	for _, service := range []string{"vpn", "web", "worker"} {
 		if inspect(service, "{{.Id}}") == ids[service] {
