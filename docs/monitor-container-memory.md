@@ -22,7 +22,7 @@ Synthetic successful data inside the existing `brine.agent.read/1` envelope:
 }
 ```
 
-`observedAt` is the Docker stats `read` timestamp, normalized to UTC RFC3339Nano, not the agent request time. `memoryUsageBytes` is Docker's raw `memory_stats.usage`, unsigned integer bytes (includes cache if Docker reports it). Zero is a valid reading, but an absent, null, invalid or unsafe-to-display integer is not zero. Do not infer process RSS, working set, application health or readiness. Brine must validate the exact ID, timestamp and value before showing the sample, and distinguish unsupported, unavailable and stale. Do not use the client wall clock alone to infer delivery freshness: validate source time on the agent and track elapsed time since receipt in the browser.
+`observedAt` is the Docker stats `read` timestamp, normalized to UTC RFC3339Nano, not the agent request time. `memoryUsageBytes` is Docker's raw `memory_stats.usage`, unsigned integer bytes (includes cache if Docker reports it). An explicit zero is a valid reading, but an absent, null, invalid or unsafe-to-display integer is not zero. Docker v25 and v28 encode `usage` with `omitempty`; when Docker omits the field the agent cannot distinguish zero from missing and reports unavailable. Do not infer process RSS, working set, application health or readiness. Brine must validate the exact ID, timestamp and value before showing the sample, and distinguish unsupported, unavailable and stale. Do not use the client wall clock alone to infer delivery freshness: validate source time on the agent and track elapsed time since receipt in the browser.
 
 ## Acquisition and failure
 
