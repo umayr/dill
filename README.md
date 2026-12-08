@@ -206,7 +206,7 @@ and [snapshot staging](docs/snapshot-staging.md).
 run `dill import compose compose.yaml > compose.pkl` (or invoke `dill-import`
 directly). Review the generated file before deployment: it may contain
 plaintext environment values. Use `--schema URI` before the input filename to
-select a schema; the default is the immutable v0.13.1 schema source. For offline evaluation use a local schema supporting `Dependency` (v0.11.0 or later). The importer
+select a schema; the default is an immutable Dill schema source revision. For offline evaluation use the `dill.pkl` from the same Dill revision as the importer. The importer
 does not fetch schemas, evaluate Pkl, contact an engine, or modify files itself.
 Its output uses the schema's default engine (currently Podman); select the
 appropriate engine before deploying.
@@ -217,7 +217,7 @@ The importer accepts explicit images, string-valued environment maps,
 quoted published TCP/UDP port mappings, and long-form absolute bind mounts with
 `type`, `source`, `target`, optional `read_only`, and an explicit
 `bind: {create_host_path: false}`. This avoids Compose's default host-directory
-creation, which Dill's bind mounts do not provide. Explicit external volume names, literal command/entrypoint vectors, string labels and users, and ordinary restart policies are supported. It rejects builds, implicit volume names, Compose restart propagation, interpolation, aliases and implicit environment values. It does not infer
+creation, which Dill's bind mounts do not provide. Explicit external volume names, literal command/entrypoint vectors, string labels and users, and ordinary restart policies are supported. It rejects builds, implicit volume names, Compose restart propagation, interpolation, aliases and implicit environment values. `network_mode: service:vpn` maps to a [managed network owner](docs/managed-network-owner.md); other network modes are not inferred. It does not infer
 Compose networking, volume ownership or host bind-mount safety. Review the
 result, select the correct engine and run `dill validate` and `dill plan`
 before applying; conversion does not guarantee equivalent runtime behavior.

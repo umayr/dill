@@ -26,13 +26,14 @@ var serviceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var envName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 type service struct {
-	deps   []dependencyEdge
-	health *importedHealthcheck
-	image  string
-	env    map[string]string
-	ports  []string
-	mounts []mount
-	fields serviceFields
+	networkOwner string
+	deps         []dependencyEdge
+	health       *importedHealthcheck
+	image        string
+	env          map[string]string
+	ports        []string
+	mounts       []mount
+	fields       serviceFields
 }
 type mount struct {
 	source, target string
@@ -114,6 +115,7 @@ func validateConverted(services map[string]service, declarations map[string]conf
 	for name, s := range services {
 		svc := &config.Service{Image: s.image, Environment: s.env, HealthCheck: s.health.runtimeConfig(), Conditions: map[string]config.DependencyCondition{}}
 		s.fields.apply(svc)
+		svc.NetworkOwner = s.networkOwner
 		for _, edge := range s.deps {
 			svc.DependsOn = append(svc.DependsOn, edge.service)
 			svc.Conditions[edge.service] = edge.condition
@@ -146,6 +148,9 @@ func validateConverted(services map[string]service, declarations map[string]conf
 		cfg.Services[name] = svc
 	}
 	if err := config.BindVolumes(cfg); err != nil {
+		return err
+	}
+	if err := config.BindNetworkOwners(cfg); err != nil {
 		return err
 	}
 	return config.ValidateRuntime(cfg)
@@ -218,7 +223,7 @@ func literal(n *yaml.Node, label string) (string, error) {
 }
 func parseService(n *yaml.Node, declarations map[string]config.VolumeDeclaration) (service, error) {
 	var s service
-	m, err := mapping(n, "service", "image", "environment", "ports", "volumes", "depends_on", "healthcheck", "restart", "command", "entrypoint", "labels", "user")
+	m, err := mapping(n, "service", "image", "environment", "ports", "volumes", "depends_on", "healthcheck", "restart", "command", "entrypoint", "labels", "user", "network_mode")
 	if err != nil {
 		return s, err
 	}
@@ -228,6 +233,14 @@ func parseService(n *yaml.Node, declarations map[string]config.VolumeDeclaration
 	}
 	if strings.TrimSpace(s.image) == "" {
 		return s, problem(m["image"], "image must not be empty")
+	}
+	if v := m["network_mode"]; v != nil {
+		mode, e := literal(v, "network mode")
+		owner, ok := strings.CutPrefix(mode, "service:")
+		if e != nil || !ok || !serviceName.MatchString(owner) {
+			return s, problem(v, "only same-project service network ownership is supported")
+		}
+		s.networkOwner = owner
 	}
 	s.fields, err = parseServiceFields(m)
 	if err != nil {
@@ -411,6 +424,9 @@ func render(schema string, services map[string]service, declarations map[string]
 		}
 		s.health.render(&b)
 		s.fields.render(&b)
+		if s.networkOwner != "" {
+			fmt.Fprintf(&b, "      networkOwner = %s\n", pklString(s.networkOwner))
+		}
 		if len(s.env) > 0 {
 			b.WriteString("      environment {\n")
 			keys := make([]string, 0, len(s.env))

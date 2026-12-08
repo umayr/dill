@@ -31,6 +31,9 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			return err
 		}
 	}
+	if err := config.CheckNamespaceSelection(st.Config, services); err != nil {
+		return err
+	}
 	sn := st.Name
 	capture, captureErr := opts.checkedCapture("stop", sn)
 	if captureErr != nil {
@@ -183,6 +186,11 @@ func runDirectStart(ctx context.Context, opts commandOptions, args []string, res
 	for _, svc := range selected {
 		if len(svc.Secrets) > 0 {
 			return config.ErrSecretUnavailable
+		}
+	}
+	for n, s := range cfg.Services {
+		if s.NetworkOwner != "" && (selected[n] != nil || selected[s.NetworkOwner] != nil) {
+			return fmt.Errorf("use ordinary up to reconcile managed network owner %q and its consumers", s.NetworkOwner)
 		}
 	}
 	if *noDeps {

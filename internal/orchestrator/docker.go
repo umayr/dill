@@ -412,7 +412,12 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 		CapAdd:        strslice.StrSlice(svc.CapAdd),
 		Resources:     hostResources,
 	}
-	if svc.NetworkMode != "" {
+	if svc.NetworkOwner != "" {
+		if svc.NamespaceID == "" {
+			return "", fmt.Errorf("network namespace owner ID required")
+		}
+		hostCfg.NetworkMode = container.NetworkMode("container:" + svc.NamespaceID)
+	} else if svc.NetworkMode != "" {
 		hostCfg.NetworkMode = container.NetworkMode(svc.NetworkMode)
 	}
 	if svc.Init != nil {
@@ -422,7 +427,7 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	// Attach to the per-stack user-defined network (enables DNS by service name).
 	// Skip if the service uses a special network mode (host, container:X, etc.).
 	var netCfg *network.NetworkingConfig
-	if svc.NetworkMode == "" {
+	if svc.NetworkMode == "" && svc.NetworkOwner == "" {
 		netCfg = &network.NetworkingConfig{
 			EndpointsConfig: map[string]*network.EndpointSettings{
 				stackName: {Aliases: []string{name}},

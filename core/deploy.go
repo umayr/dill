@@ -277,6 +277,11 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	if err := plan.CheckPreparedImages(ctx, filtered, selected, engine); err != nil {
 		return err
 	}
+	detach, owners, err := prepareNamespaceReplacement(ctx, engine, o.Stack, &copyCfg, filtered, sink)
+	if err != nil {
+		return err
+	}
+	graph.PinNamespaceOwners(owners)
 	var errs []error
 	for _, r := range intent.Resources {
 		if o.Progress != nil {
@@ -301,6 +306,12 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 		case plan.KindNoop:
 			actions[ch.Service] = dag.ActionNoop
 		}
+	}
+	for _, r := range detach.Resources {
+		if err := detach.Remove(ctx, engine, r); err != nil {
+			return fmt.Errorf("namespace detach incomplete; inspect retained services: %w", err)
+		}
+		actions[r.Service] = dag.ActionCreate
 	}
 	before := jobRun{cfg: cfg, engine: engine, stack: o.Stack}
 	var post []string

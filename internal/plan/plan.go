@@ -200,6 +200,7 @@ func compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackNa
 }
 func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, stackName string, selected map[string]bool, mounts map[string][]config.ResolvedSecret, target string, broker bool) (*Plan, error) {
 	var changes []Change
+	stoppedOwners := map[string]bool{}
 	desiredContainers := make(map[string]bool, len(cfg.Services))
 	for name, svc := range cfg.Services {
 		cn := svc.EffectiveContainerName(stackName, name)
@@ -229,6 +230,52 @@ func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, sta
 			return nil, fmt.Errorf("resolving local image for %s: %w", name, err)
 		}
 
+		if owner := svc.NetworkOwner; owner != "" {
+			if selected != nil || broker {
+				return nil, fmt.Errorf("network sharing requires ordinary deployment")
+			}
+			other := cfg.Services[owner]
+			if other == nil {
+				return nil, fmt.Errorf("absent network owner")
+			}
+			ownerName := other.EffectiveContainerName(stackName, owner)
+			parent, err := engine.InspectConfig(ctx, ownerName)
+			cp := *svc
+			if err != nil {
+				if !isNotFound(err) {
+					return nil, err
+				}
+			} else {
+				if err := orchestrator.CheckOwnership(ownerName, stackName, owner, parent); err != nil {
+					return nil, err
+				}
+				if parent.ID == "" {
+					return nil, fmt.Errorf("network owner ID unknown")
+				}
+				statusSource, ok := engine.(interface {
+					ServiceStatus(context.Context, string) (*orchestrator.ContainerStatus, error)
+				})
+				if !ok {
+					return nil, fmt.Errorf("network owner state cannot be verified")
+				}
+				st, err := statusSource.ServiceStatus(ctx, parent.ID)
+				if err != nil {
+					return nil, err
+				}
+				if st == nil {
+					return nil, fmt.Errorf("network owner state unknown")
+				}
+				switch st.State {
+				case "running":
+				case "exited", "stopped", "configured", "created":
+					stoppedOwners[owner] = true
+				default:
+					return nil, fmt.Errorf("network owner %q is not available for reconciliation", owner)
+				}
+				cp.NamespaceID = parent.ID
+			}
+			svc = &cp
+		}
 		diffs, err := diffConfigsChecked(name, svc, live, localImageID, stackName, target, mounts[name])
 		if err != nil {
 			return nil, fmt.Errorf("diff %s: %w", name, err)
@@ -244,6 +291,13 @@ func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, sta
 			changes = append(changes, Change{Service: name, Kind: KindNoop})
 		} else {
 			changes = append(changes, Change{Service: name, Kind: KindRecreate, Diffs: diffs})
+		}
+	}
+
+	for i, c := range changes {
+		if stoppedOwners[c.Service] && c.Kind == KindNoop {
+			changes[i].Kind = KindRecreate
+			changes[i].Diffs = append(changes[i].Diffs, FieldDiff{Field: "networkOwnerState", Before: "stopped", After: "replace before reattaching consumers"})
 		}
 	}
 
@@ -415,7 +469,11 @@ func diffConfigsChecked(name string, svc *config.Service, live *orchestrator.Liv
 	// networkMode — treat "", "bridge", "default" as equivalent.
 	// Docker sets NetworkMode="bridge" on containers attached to a user-defined
 	// network even when the user didn't specify a mode.
-	if normalizeNetworkMode(svc.NetworkMode) != normalizeNetworkMode(live.NetworkMode) {
+	if svc.NetworkOwner != "" {
+		if svc.NamespaceID == "" || live.NetworkMode != "container:"+svc.NamespaceID {
+			diffs = append(diffs, FieldDiff{Field: "networkOwner", Before: live.NetworkMode, After: svc.NetworkOwner})
+		}
+	} else if normalizeNetworkMode(svc.NetworkMode) != normalizeNetworkMode(live.NetworkMode) {
 		diffs = append(diffs, FieldDiff{Field: "networkMode", Before: live.NetworkMode, After: svc.NetworkMode})
 	}
 

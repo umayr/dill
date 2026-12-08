@@ -69,7 +69,10 @@ func TestConvertAndEvaluate(t *testing.T) {
   worker:
     image: busybox
     depends_on: [seed]
+    network_mode: service:router
     healthcheck: {test: [CMD, echo, ok], interval: 2s, timeout: 1s, start_period: 3s, retries: 2}
+  router:
+    image: nginx:alpine
   seed:
     image: busybox
     restart: "no"
@@ -97,6 +100,7 @@ volumes:
 		Config struct {
 			Volumes  map[string]struct{ Ownership, Name string }
 			Services map[string]struct {
+				NetworkOwner        string
 				Entrypoint, Command []string
 				User, Restart       string
 				Labels              map[string]string
@@ -129,6 +133,9 @@ volumes:
 		t.Fatalf("incorrect service fields: %+v", s)
 	}
 	worker := result.Config.Services["worker"]
+	if worker.NetworkOwner != "router" {
+		t.Fatalf("network owner lost: %+v", worker)
+	}
 	if len(s.DependsOn) != 2 || s.DependsOn[0].Service != "seed" || s.DependsOn[0].Condition != "completed" || s.DependsOn[1].Service != "worker" || s.DependsOn[1].Condition != "healthy" || len(worker.DependsOn) != 1 || worker.DependsOn[0].Condition != "started" || worker.Healthcheck == nil || strings.Join(worker.Healthcheck.Test, " ") != "CMD echo ok" || worker.Healthcheck.Retries != 2 {
 		t.Fatalf("incorrect translated dependencies or healthcheck: web=%+v worker=%+v", s, worker)
 	}
@@ -140,6 +147,8 @@ volumes:
 func TestRejectUnsupportedAndAmbiguous(t *testing.T) {
 	for name, input := range map[string]string{
 		"retry count":                   "services: {a: {image: nginx, restart: 'on-failure:3'}}",
+		"unsafe net owner":              "services: {a: {image: test, network_mode: 'container:not-managed'}}",
+		"optional namespace":            "services: {a: {image: test, network_mode: 'service:b', depends_on: {b: {required: false, condition: service_started}}}, b: {image: test}}",
 		"unknown root":                  "services: {}\nnetworks: {}\n",
 		"build":                         "services:\n  a:\n    image: nginx\n    build: .\n",
 		"duplicate":                     "services:\n  a:\n    image: a\n    image: b\n",
