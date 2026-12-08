@@ -67,6 +67,7 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 		User          string
 		Init          *bool
 		Conditions    map[string]DependencyCondition `json:",omitempty"`
+		Policies      map[string]DependencyPolicy    `json:",omitempty"`
 		Privileged    bool                           `json:",omitempty"`
 		CapAdd        []string
 		Devices       []string
@@ -88,6 +89,7 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 		User:          svc.User,
 		Init:          svc.Init,
 		Conditions:    svc.Conditions,
+		Policies:      svc.Policies,
 		Privileged:    svc.Privileged,
 		CapAdd:        svc.CapAdd,
 		Devices:       svc.Devices,

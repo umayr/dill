@@ -173,7 +173,15 @@ func ComputePlan(ctx context.Context, cfg *Config, source PlanSource, stack stri
 	if err := config.ValidateContainerNames(cfg.Services, stack); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
-	return plan.Compute(ctx, cfg, source, stack)
+	p, err := plan.Compute(ctx, cfg, source, stack)
+	if err != nil {
+		return nil, err
+	}
+	if err := plan.PropagateReplacements(p, cfg.Services, nil); err != nil {
+		return nil, err
+	}
+	p.PopulateHooks(cfg)
+	return p, nil
 }
 
 // PlanEngine is a read-only planning source that owns its connection.

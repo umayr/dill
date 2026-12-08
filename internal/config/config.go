@@ -33,6 +33,7 @@ type Service struct {
 	Volumes        []json.RawMessage              `json:"volumes"` // string | Mount
 	Ports          []json.RawMessage              `json:"ports"`   // string | Port
 	Labels         map[string]string              `json:"labels"`
+	Policies       map[string]DependencyPolicy    `json:"-"`
 	Conditions     map[string]DependencyCondition `json:"-"`
 	DependsOn      []string                       `json:"dependsOn"`
 	Command        []string                       `json:"command"`

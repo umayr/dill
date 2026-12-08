@@ -106,6 +106,13 @@ func runUpConfig(ctx context.Context, opts commandOptions, cfg *config.DillConfi
 	if captureErr != nil {
 		return captureErr
 	}
+	if capture != nil || opts.operation != nil {
+		for _, s := range cfg.Services {
+			if len(s.Policies) > 0 {
+				return errors.New("dependency policies require ordinary deployment")
+			}
+		}
+	}
 	if (capture != nil || opts.operation != nil) && len(cfg.Volumes) > 0 {
 		return errors.New("declared volumes require ordinary deployment")
 	}

@@ -24,7 +24,7 @@ func (g *Graph) RunCaptured(ctx context.Context, engine orchestrator.Engine, sta
 	checkedActions := make(map[string]Action, len(actions))
 	for name, id := range capturedIDs {
 		action, ok := actions[name]
-		if !ok || action < ActionCreate || action > ActionStart || ((action == ActionCreate) != (id == "")) {
+		if !ok || action == ActionRestart || action < ActionCreate || action > ActionStart || ((action == ActionCreate) != (id == "")) {
 			return ErrCapturedSelectionChanged
 		}
 		ids[name] = id
