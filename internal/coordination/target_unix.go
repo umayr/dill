@@ -38,18 +38,19 @@ type Qualification struct {
 // Callers must use Client and Endpoint for every engine request, never redial
 // Socket. Loss of the connection requires a new qualification and operation.
 type Target struct {
-	client           *http.Client
-	conn             net.Conn
-	transport        *http.Transport
-	identity         string
-	engine           string
-	brokerRootful    bool
-	brokerRootless   bool
-	namespaceDigest  string
-	namespaceProfile *NamespaceProfile
-	endpointDigest   string
-	closeOnce        sync.Once
-	closeErr         error
+	client                  *http.Client
+	conn                    net.Conn
+	transport               *http.Transport
+	identity                string
+	engine                  string
+	brokerRootful           bool
+	brokerRootless          bool
+	namespaceDigest         string
+	namespaceProfile        *NamespaceProfile
+	endpointDigest          string
+	nativeLinuxSocketDigest string
+	closeOnce               sync.Once
+	closeErr                error
 }
 
 const Endpoint = "http://dill-local"
@@ -110,6 +111,10 @@ func qualifyDocker(ctx context.Context, q Qualification, layout string) (*Target
 	t.identity, _ = DockerIdentity(daemon.ID)
 	sum := sha256.Sum256([]byte("unix://" + q.Socket))
 	t.endpointDigest = "sha256:" + hex.EncodeToString(sum[:])
+	if layout == NativeDockerLayout && daemon.OSType == "linux" {
+		socketSum := sha256.Sum256([]byte(q.Socket))
+		t.nativeLinuxSocketDigest = "sha256:" + hex.EncodeToString(socketSum[:])
+	}
 	return t, nil
 }
 
@@ -188,6 +193,15 @@ func safeDaemonID(s string) bool {
 // connection. Missing metadata and user-namespace remapping are unsupported.
 // It supplements, never replaces, independent operator layout qualification.
 func (t *Target) BrokerRootful() bool { return t != nil && t.brokerRootful }
+
+// NativeLinuxSocketDigest matches the native preview's configured endpoint
+// encoding. It is available only after qualifying a native Linux Docker daemon.
+func (t *Target) NativeLinuxSocketDigest() string {
+	if t == nil {
+		return ""
+	}
+	return t.nativeLinuxSocketDigest
+}
 
 func (t *Target) Client() *http.Client   { return t.client }
 func (t *Target) Identity() string       { return t.identity }
