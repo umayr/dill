@@ -161,6 +161,11 @@ func ComputeChecked(ctx context.Context, cfg *config.DillConfig, engine orchestr
 	if req.Config != cfg || stackName != req.Stack || cfg == nil || cfg.Engine != req.Engine || !ok || endpoint.CLIEndpoint() != "unix://"+req.Socket {
 		return nil, config.ErrSecretUnavailable
 	}
+	for _, s := range cfg.Services {
+		if s == nil || len(s.Policies) != 0 {
+			return nil, config.ErrSecretUnavailable
+		}
+	}
 	mounts, err := result.Mounts(req)
 	if err != nil {
 		return nil, err
