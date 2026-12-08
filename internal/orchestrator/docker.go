@@ -246,7 +246,8 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 		return "", ErrPrivilegeDenied
 	}
 	image, constrained, err := d.preparedImages.resolve(name, svc.Image)
-	if err != nil || (constrained && !d.disposable && !d.broker) {
+	retainOnFailure, _ := ctx.Value(savedReplacementStartKey{}).(bool)
+	if err != nil || (constrained && !d.disposable && !d.broker) || (retainOnFailure && (!constrained || !d.disposable || d.broker)) {
 		return "", ErrDisposableUnavailable
 	}
 	if d.disposable || d.broker {
@@ -439,11 +440,23 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	if err != nil {
 		return "", fmt.Errorf("create %s: outcome may be unknown; container %q may be retained: %w", name, containerName, err)
 	}
+	// A prepared replacement must stop on the first uncertain response.
+	// In particular, do not delete its new container to compensate for start.
+	removeFailed := func(cleanupCtx context.Context, id string) error {
+		return d.cli.ContainerRemove(cleanupCtx, id, container.RemoveOptions{Force: true})
+	}
+	if retainOnFailure {
+		if _, valid := checkedPreparedID(resp.ID); !valid || len(resp.ID) != 64 {
+			return "", fmt.Errorf("create %s did not return an immutable container ID; result may be retained", name)
+		}
+		removeFailed = nil
+	}
 	if err := startCreated(ctx, ctx, name, containerName, resp.ID, func() error {
 		return d.cli.ContainerStart(ctx, resp.ID, container.StartOptions{})
-	}, func(cleanupCtx context.Context, id string) error {
-		return d.cli.ContainerRemove(cleanupCtx, id, container.RemoveOptions{Force: true})
-	}); err != nil {
+	}, removeFailed); err != nil {
+		if retainOnFailure {
+			return resp.ID, err
+		}
 		return "", err
 	}
 	logger.Debug("container started", "service", name, "id", resp.ID[:12])
