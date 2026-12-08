@@ -4,7 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"sort"
+
+	"github.com/umayr/dill/internal/hostagent"
 )
+
+func monitorMemoryEnabled(handler http.Handler) bool {
+	s, ok := handler.(*hostagent.Server)
+	return ok && s != nil && s.ContainerMemoryEnabled()
+}
 
 // This metadata document describes configured routes, not execution outcomes or
 // authority granted to its reader. Monitor and deployment credentials stay separate.
@@ -20,11 +27,16 @@ func writeHTTPSCapabilities(w http.ResponseWriter, backends []http.Handler, depl
 		}
 	}
 	sort.Strings(deployment)
+	monitor := []string{"capabilities", "inspect", "inventory", "logs", "session"}
+	if monitorMemoryEnabled(backends[httpsMonitor]) {
+		monitor = append(monitor, hostagent.ContainerMemoryCapability)
+		sort.Strings(monitor)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(struct {
 		Schema     string   `json:"schema"`
 		Monitor    []string `json:"monitor"`
 		Deployment []string `json:"deployment_grants"`
-	}{"dill.agent.capabilities.v1", []string{"capabilities", "inspect", "inventory", "logs", "session"}, deployment})
+	}{"dill.agent.capabilities.v1", monitor, deployment})
 }

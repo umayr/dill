@@ -324,6 +324,9 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 		cfg.RevealKey = ed25519.PublicKey(pub)
 		cfg.RevealBackend = dockerIdentity{client}
 	}
+	if *httpsListen != "" {
+		configureMonitorMemory(&cfg, *engine)
+	}
 	server, err := hostagent.New(cfg)
 	if err != nil {
 		return err
