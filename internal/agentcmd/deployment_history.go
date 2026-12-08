@@ -42,11 +42,13 @@ type deploymentStatus struct {
 
 type deploymentRecord struct {
 	deploymentStatus
-	Mode     string                      `json:"mode"`
-	StageID  string                      `json:"stageId,omitempty"`
-	Manifest string                      `json:"manifest,omitempty"`
-	Owned    []operation.ManagedResource `json:"owned,omitempty"`
-	Broker   *brokersecret.Reference     `json:"broker,omitempty"`
+	Mode            string                      `json:"mode"`
+	StageID         string                      `json:"stageId,omitempty"`
+	Manifest        string                      `json:"manifest,omitempty"`
+	Owned           []operation.ManagedResource `json:"owned,omitempty"`
+	Broker          *brokersecret.Reference     `json:"broker,omitempty"`
+	CandidateDigest string                      `json:"candidateDigest,omitempty"`
+	CandidatePrior  string                      `json:"candidatePriorRequestId,omitempty"`
 }
 
 type deploymentHistoryFile struct {
@@ -102,7 +104,7 @@ func (h *deploymentHistory) load(requireExisting bool) error {
 	var file deploymentHistoryFile
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&file) != nil || dec.Decode(new(any)) != io.EOF || (file.Version != 1 && file.Version != 2 && file.Version != 3) || file.Target != h.target || file.Rows == nil || (file.Version == 1 && len(file.Rows) > legacyHistoryLimit) {
+	if dec.Decode(&file) != nil || dec.Decode(new(any)) != io.EOF || (file.Version < 1 || file.Version > 4) || file.Target != h.target || file.Rows == nil || (file.Version == 1 && len(file.Rows) > legacyHistoryLimit) {
 		return errors.New("invalid deployment history")
 	}
 	canonical, err := canonicalHistory(file)
@@ -112,7 +114,14 @@ func (h *deploymentHistory) load(requireExisting bool) error {
 	seen := make(map[string]bool, len(file.Rows))
 	latest := make(map[string]deploymentRecord)
 	brokerSeen := make(map[string]bool)
+	consumed := make(map[string]bool)
 	for _, r := range file.Rows {
+		if r.CandidateDigest != "" {
+			if file.Version != 4 || consumed[r.CandidateDigest] || r.CandidatePrior != latest[r.Stack].RequestID {
+				return errors.New("invalid prepared admission history")
+			}
+			consumed[r.CandidateDigest] = true
+		}
 		if (r.Broker != nil && file.Version < 3) || seen[r.RequestID] || !(validDeploymentRecord(r) || file.Version >= 2 && validCompactRecord(r)) || (r.Mode != "fence" && !allowedDeploymentMode(recordNextMode(latest[r.Stack]), r.Mode)) {
 			return errors.New("invalid deployment history record")
 		}
@@ -126,6 +135,9 @@ func (h *deploymentHistory) load(requireExisting bool) error {
 		if !ignoresOwnership(r) {
 			latest[r.Stack] = r
 		}
+	}
+	if file.Version == 4 && len(consumed) == 0 {
+		return errors.New("missing prepared admission history")
 	}
 	keep := ownershipPayloads(file.Rows)
 	for _, r := range file.Rows {
@@ -187,9 +199,12 @@ func (h *deploymentHistory) initializeJournal() error {
 func (h *deploymentHistory) save(rows []deploymentRecord, headroom int) error {
 	version := 2
 	for _, r := range rows {
+		if r.CandidateDigest != "" {
+			version = 4
+			break
+		}
 		if r.Broker != nil {
 			version = 3
-			break
 		}
 	}
 	b, err := json.Marshal(deploymentHistoryFile{Version: version, Target: h.target, Rows: rows, Journal: h.journal})
@@ -219,7 +234,8 @@ func (h *deploymentHistory) save(rows []deploymentRecord, headroom int) error {
 }
 
 // Drop snapshot and resource payloads only when they can no longer influence
-// admission. Request IDs, terminal results and the mode chain are permanent.
+// admission. Request IDs, consumed candidates, terminal results and the mode
+// chain are permanent.
 func compactHistory(rows []deploymentRecord) []deploymentRecord {
 	keep := ownershipPayloads(rows)
 	for i := range rows {
@@ -254,6 +270,9 @@ func ownershipPayloads(rows []deploymentRecord) map[string]bool {
 }
 
 func validCompactRecord(r deploymentRecord) bool {
+	if !validCandidateRow(r) {
+		return false
+	}
 	if r.Broker != nil && (r.Action != "" || !r.Broker.Valid() || r.Broker.Scope.Stack != r.Stack || r.Mode == "remove") {
 		return false
 	}
@@ -326,8 +345,28 @@ func (h *deploymentHistory) managed(stack string) (deploymentRecord, string) {
 }
 
 func (h *deploymentHistory) reserve(row deploymentRecord, expectedPrevious string) error {
+	if row.CandidateDigest != "" || row.CandidatePrior != "" {
+		return errOperationConflict
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.reserveLocked(row, expectedPrevious)
+}
+
+// reservePrepared atomically spends the candidate together with the one
+// request that may execute it. The caller must separately authenticate and
+// prove the loaded candidate and current locked inputs before admission.
+func (h *deploymentHistory) reservePrepared(row deploymentRecord, expectedPrevious, expectedJournal string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !validApplyID(expectedJournal) || expectedJournal != h.journal || !validApplyID(expectedPrevious) || !preflight.ValidDigest(row.CandidateDigest) || row.CandidatePrior != "" {
+		return errOperationConflict
+	}
+	row.CandidatePrior = expectedPrevious
+	return h.reserveLocked(row, expectedPrevious)
+}
+
+func (h *deploymentHistory) reserveLocked(row deploymentRecord, expectedPrevious string) error {
 	previous, mode := h.managedLocked(row.Stack)
 	// Recheck the monotonic broker boundary under the same reservation lock.
 	// A failed/none broker attempt still retires unprotected admission.
@@ -342,7 +381,7 @@ func (h *deploymentHistory) reserve(row deploymentRecord, expectedPrevious strin
 		return errOperationConflict
 	}
 	for _, r := range h.rows {
-		if r.RequestID == row.RequestID {
+		if r.RequestID == row.RequestID || row.CandidateDigest != "" && row.CandidateDigest == r.CandidateDigest {
 			return errOperationConflict
 		}
 	}
@@ -385,7 +424,17 @@ func (h *deploymentHistory) fence(id, stack string) (deploymentStatus, error) {
 func validRecordStatus(r deploymentRecord) bool {
 	return validDeploymentStatus(r.deploymentStatus) && !(r.State == "succeeded" && r.Effects == "none" && r.Broker == nil && !validLifecycleAction(r.Action))
 }
+func validCandidateRow(r deploymentRecord) bool {
+	if r.CandidateDigest == "" {
+		return r.CandidatePrior == ""
+	}
+	return preflight.ValidDigest(r.CandidateDigest) && validApplyID(r.CandidatePrior) && r.Mode == "update" && r.Broker == nil && r.Action == ""
+}
+
 func validDeploymentRecord(r deploymentRecord) bool {
+	if !validCandidateRow(r) {
+		return false
+	}
 	if r.Broker != nil && (r.Action != "" || !r.Broker.Valid() || r.Broker.Scope.Stack != r.Stack || r.Broker.Scope.SourceDigest != "sha256:"+r.Manifest || r.Mode == "remove" || r.Mode == "fence") {
 		return false
 	}
