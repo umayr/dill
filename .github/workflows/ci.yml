@@ -170,6 +170,10 @@ jobs:
         env:
           IMAGE_LOCK_PILOT_DISPOSABLE_DOCKER: "yes"
         run: make build && bash scripts/image-lock-pilot.sh
+      - name: Verify explicit private digest preparation
+        env:
+          DILL_TEST_PRIVATE_PULL: "yes"
+        run: make build && bash scripts/qualify-private-pull.sh docker
       - name: Run integration tests
         env:
           DILL_TEST_ENGINE: docker
@@ -231,6 +235,10 @@ jobs:
           done
           echo "Podman socket did not appear" >&2
           exit 1
+      - name: Verify explicit private digest preparation
+        env:
+          DILL_TEST_PRIVATE_PULL: "yes"
+        run: make build && bash scripts/qualify-private-pull.sh podman
       - name: Run integration tests
         env:
           DILL_TEST_ENGINE: podman
