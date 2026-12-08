@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/umayr/dill/internal/coordination"
 	"github.com/umayr/dill/internal/operation"
+	"github.com/umayr/dill/internal/preflight"
 )
 
 // RevalidateNativeDockerUpdate compares saved actions with the current owned
@@ -30,7 +32,7 @@ func RevalidateNativeDockerUpdate(ctx context.Context, target *coordination.Targ
 	}
 	seen := make(map[string]bool, len(update.Replacements))
 	for _, replacement := range update.Replacements {
-		if !nativeContainer(ctx, target, update.Stack, replacement.ContainerName, replacement.OldID, update.NetworkID) {
+		if !nativeContainer(ctx, target, update.Stack, replacement.ContainerName, replacement.OldID, update.NetworkID, "") {
 			return ErrEvidence
 		}
 		if !seen[replacement.Image] {
@@ -44,6 +46,45 @@ func RevalidateNativeDockerUpdate(ctx context.Context, target *coordination.Targ
 		return ErrEvidence
 	}
 	return nil
+}
+
+// VerifyNativeDockerReplacements returns exact new ownership only if the
+// retained connection proves the complete new membership, original network,
+// and immutable image in each replacement. This is not a health check.
+func VerifyNativeDockerReplacements(ctx context.Context, target *coordination.Target, update BoundUpdate, ids []string) ([]operation.ManagedResource, error) {
+	if !update.valid() || !matchesNativeTarget(target, update.Target) || len(ids) != len(update.Replacements) {
+		return nil, ErrEvidence
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	seen := map[string]bool{update.NetworkID: true}
+	for _, action := range update.Replacements {
+		seen[action.OldID] = true
+	}
+	replaced := update
+	replaced.Replacements = slices.Clone(update.Replacements)
+	owned := []operation.ManagedResource{{Kind: "network", Name: update.Stack, ID: update.NetworkID}}
+	for i, id := range ids {
+		if !preflight.ValidID(id) || seen[id] {
+			return nil, ErrEvidence
+		}
+		seen[id] = true
+		replaced.Replacements[i].OldID = id
+		owned = append(owned, operation.ManagedResource{Kind: "container", Name: update.Replacements[i].ContainerName, ID: id})
+	}
+	if !nativePreparedMembership(ctx, target, replaced) || !nativeNetwork(ctx, target, update.Stack, update.NetworkID) {
+		return nil, ErrEvidence
+	}
+	for i, action := range update.Replacements {
+		if !nativeContainer(ctx, target, update.Stack, action.ContainerName, ids[i], update.NetworkID, action.ImageID) {
+			return nil, ErrEvidence
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ErrEvidence
+	}
+	operation.SortManaged(owned)
+	return owned, nil
 }
 
 func matchesPreparedOwnership(update BoundUpdate, owned operation.ManagedExpectation) bool {

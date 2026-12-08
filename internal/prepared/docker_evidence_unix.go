@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/distribution/reference"
@@ -47,7 +48,7 @@ func BindNativeDockerUpdate(ctx context.Context, target *coordination.Target, in
 			continue
 		}
 		if resource.Kind != "container" || resource.Action != "recreate" || resource.Presence != "present" || !preflight.ValidID(resource.Identity) ||
-			!nativeContainer(ctx, target, input.Stack, resource.Name, resource.Identity, networkID) {
+			!nativeContainer(ctx, target, input.Stack, resource.Name, resource.Identity, networkID, "") {
 			return BoundUpdate{}, ErrEvidence
 		}
 		containers = append(containers, ContainerEvidence{ID: resource.Identity, MountFree: true})
@@ -89,10 +90,11 @@ func nativeNetwork(ctx context.Context, target *coordination.Target, stack, id s
 	return inspect(ctx, target, "/networks/"+id, &data) && data.ID == id && data.Name == stack && data.Driver == "bridge" && data.Scope == "local" && nativeOwned(data.Labels, stack)
 }
 
-func nativeContainer(ctx context.Context, target *coordination.Target, stack, name, id, networkID string) bool {
+func nativeContainer(ctx context.Context, target *coordination.Target, stack, name, id, networkID, expectedImageID string) bool {
 	var data struct {
 		ID     string `json:"Id"`
 		Name   string
+		Image  string
 		Mounts json.RawMessage
 		Config *struct {
 			Labels  map[string]string
@@ -107,10 +109,13 @@ func nativeContainer(ctx context.Context, target *coordination.Target, stack, na
 			Networks map[string]*struct{ NetworkID string }
 		}
 	}
-	if !inspect(ctx, target, "/containers/"+id+"/json", &data) || data.ID != id || data.Name != "/"+name ||
+	if !inspect(ctx, target, "/containers/"+id+"/json", &data) || data.ID != id || data.Name != "/"+name || (expectedImageID != "" && data.Image != expectedImageID) ||
 		data.Config == nil || data.HostConfig == nil || data.NetworkSettings == nil || !nativeOwned(data.Config.Labels, stack) ||
 		!emptyCollection[[]json.RawMessage](data.Mounts) || !emptyCollection[map[string]json.RawMessage](data.Config.Volumes) ||
 		len(data.HostConfig.Binds)+len(data.HostConfig.Mounts)+len(data.HostConfig.VolumesFrom)+len(data.HostConfig.Tmpfs) != 0 || len(data.NetworkSettings.Networks) != 1 {
+		return false
+	}
+	if expectedImageID != "" && data.Config.Labels["dill.service"] != strings.TrimPrefix(name, stack+"_") {
 		return false
 	}
 	attached := data.NetworkSettings.Networks[stack]

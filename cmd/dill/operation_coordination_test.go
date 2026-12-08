@@ -52,6 +52,8 @@ type coordinatedDockerFixture struct {
 	writeStarted                                         chan struct{}
 	preparedRepo                                         string
 	preparedNetworkRead                                  func()
+	preparedNewID                                        string
+	preparedWrites                                       []string
 }
 
 func newCoordinatedDocker(t *testing.T, exists bool) *coordinatedDockerFixture {
@@ -100,6 +102,9 @@ func (f *coordinatedDockerFixture) serve(w http.ResponseWriter, r *http.Request)
 	}
 	if r.Method != "GET" && r.Method != "HEAD" {
 		f.writes++
+		if f.preparedNewID != "" {
+			f.preparedWrites = append(f.preparedWrites, r.Method+" "+path)
+		}
 		heads, _ := filepath.Glob(filepath.Join(f.stateDir, "*.json"))
 		if len(heads) < 3 {
 			f.uncoordinatedWrite = true
@@ -278,8 +283,12 @@ func (f *coordinatedDockerFixture) serve(w http.ResponseWriter, r *http.Request)
 		f.liveHost = nil
 		f.exists = true
 		f.running = false
+		id := strings.Repeat("a", 64)
+		if f.preparedNewID != "" {
+			id, f.liveContainerID = f.preparedNewID, f.preparedNewID
+		}
 		w.WriteHeader(201)
-		json.NewEncoder(w).Encode(map[string]any{"Id": strings.Repeat("a", 64), "Warnings": []string{}})
+		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Warnings": []string{}})
 	case strings.HasSuffix(path, "/start"):
 		f.running = true
 		w.WriteHeader(204)
