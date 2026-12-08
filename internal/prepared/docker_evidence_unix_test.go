@@ -88,7 +88,7 @@ func TestBindNativeDockerUpdateEvidence(t *testing.T) {
 					if scenario == "different repository" {
 						repository = "other" + repository
 					}
-					data = map[string]any{"Id": f.images[0].ID, "RepoDigests": []string{repository}, "Config": map[string]any{"Volumes": nil}}
+					data = map[string]any{"Id": f.images[0].ID, "RepoDigests": []string{repository}, "Config": map[string]any{}}
 					if scenario == "image volume" {
 						data["Config"] = map[string]any{"Volumes": map[string]any{"/data": struct{}{}}}
 					}

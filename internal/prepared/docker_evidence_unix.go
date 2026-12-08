@@ -116,9 +116,11 @@ func nativeImage(ctx context.Context, target *coordination.Target, name string) 
 	var data struct {
 		ID          string `json:"Id"`
 		RepoDigests []string
-		Config      *struct{ Volumes json.RawMessage }
+		Config      *struct{ Volumes map[string]json.RawMessage }
 	}
-	if !inspect(ctx, target, "/images/"+url.PathEscape(name)+"/json", &data) || !preflight.ValidDigest(data.ID) || data.Config == nil || !emptyCollection[map[string]json.RawMessage](data.Config.Volumes) {
+	if !inspect(ctx, target, "/images/"+url.PathEscape(name)+"/json", &data) || !preflight.ValidDigest(data.ID) || data.Config == nil || len(data.Config.Volumes) != 0 {
+		// Docker's OCI image configuration omits an empty Volumes map.
+		// The Config object itself is required; malformed fields fail inspect.
 		return ""
 	}
 	for _, candidate := range data.RepoDigests {
