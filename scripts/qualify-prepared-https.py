@@ -92,6 +92,10 @@ def main():
             try:
                 conn.connect()
                 require(conn.sock.getpeercert(binary_form=True) == expected_cert, "unexpected loopback TLS leaf")
+                # The server permits 30s of verification plus five minutes of
+                # admitted work. Keep the short timeout for every other call.
+                if method == "POST" and path in ("/v1/deploy/journal-apply", "/v1/deploy/candidate-apply"):
+                    conn.sock.settimeout(365)
                 headers = {"Authorization": "Bearer " + token}
                 if journal is not None:
                     headers[JOURNAL] = journal
@@ -175,14 +179,27 @@ def main():
             headers, view = expect("POST", "/v1/deploy/preview", deploy, 200, old_src, journal)
             require(headers.get("X-Dill-Deployment-Mode") == "create", "seed did not qualify as create")
             before = secrets.token_hex(16)
-            _, seed = expect("POST", "/v1/deploy/journal-apply", deploy, 200,
-                             old_src | {"selectionDigest": view["selectionDigest"], "requestId": before, "confirm": "create"}, journal)
+            print("prepared HTTPS phase: ordinary managed seed", flush=True)
+            try:
+                _, seed = expect("POST", "/v1/deploy/journal-apply", deploy, 200,
+                                 old_src | {"selectionDigest": view["selectionDigest"], "requestId": before, "confirm": "create"}, journal)
+            except TimeoutError:
+                # Observe only the original request. A timeout is not a signal
+                # to seed a second time or continue from guessed ownership.
+                try:
+                    status, _, body = request("GET", "/v1/deploy/operations/" + before, deploy, journal=journal)
+                    state = json.loads(body).get("state") if status == 200 else "unavailable"
+                    print(f"original seed after timeout: HTTP {status}, state {state}", flush=True)
+                except (OSError, ValueError, http.client.HTTPException):
+                    print("original seed after timeout: status unavailable", flush=True)
+                raise
             require(seed["requestId"] == before and seed["state"] == "succeeded", "seed did not establish managed ownership")
             old_id, seen_old_image = container()
             require(seen_old_image == old_image, "wrong managed seed image")
             net_id = docker("network", "inspect", "--format", "{{.Id}}", stack)
             stop()
             start(True)
+            print("prepared HTTPS phase: capture and reviewed apply", flush=True)
             new_src = upload(new_ref)
             headers, view = expect("POST", "/v1/deploy/preview", deploy, 200, new_src, journal)
             require(headers.get("X-Dill-Prior-Request") == before, "preview did not retain the journal predecessor")
