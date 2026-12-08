@@ -29,20 +29,20 @@ type ImageEvidence struct {
 // BoundUpdate is a detached projection of one qualified read. It does not
 // allocate a candidate, grant approval, or replace fresh locked comparison.
 type BoundUpdate struct {
-	Target          preflight.Target
-	Stack           string
-	InputDigest     string
-	SelectionDigest string
-	NetworkID       string
-	Replacements    []Replacement
+	Target          preflight.Target `json:"target"`
+	Stack           string           `json:"stack"`
+	InputDigest     string           `json:"inputDigest"`
+	SelectionDigest string           `json:"selectionDigest"`
+	NetworkID       string           `json:"networkId"`
+	Replacements    []Replacement    `json:"replacements"`
 }
 
 type Replacement struct {
-	Service       string
-	ContainerName string
-	OldID         string
-	Image         string
-	ImageID       string
+	Service       string `json:"service"`
+	ContainerName string `json:"containerName"`
+	OldID         string `json:"oldId"`
+	Image         string `json:"image"`
+	ImageID       string `json:"imageId"`
 }
 
 // BindUpdate requires a complete owned stack and exact recreate actions. The
