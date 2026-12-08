@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"sync/atomic"
 	"time"
+
+	"github.com/umayr/dill/internal/hostagent"
 )
 
 const memoryUpstreamLimit = 2 << 20
@@ -20,14 +22,20 @@ const memoryUpstreamLimit = 2 << 20
 var (
 	memoryID             = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	errMemoryUnavailable = errors.New("container memory unavailable")
-	errMemoryBinding     = errors.New("memory engine binding changed")
-	errMemoryNotFound    = errors.New("memory container not found")
-	errMemoryLimit       = errors.New("memory acquisition limit exceeded")
+	errMemoryBinding     = hostagent.ErrMemoryBinding
+	errMemoryNotFound    = hostagent.ErrNotFound
+	errMemoryLimit       = hostagent.ErrMemoryLimit
 )
 
-type containerMemory struct {
-	ObservedAt time.Time
-	UsageBytes uint64
+type containerMemory = hostagent.ContainerMemory
+
+func configureMonitorMemory(c *hostagent.Config, socket string) {
+	if c.EngineKind == "docker" {
+		daemonID := c.DaemonID
+		c.ContainerMemory = func(ctx context.Context, id string) (hostagent.ContainerMemory, error) {
+			return observeContainerMemory(ctx, socket, daemonID, id)
+		}
+	}
 }
 
 // observeContainerMemory qualifies all reads on a single Unix connection. A
