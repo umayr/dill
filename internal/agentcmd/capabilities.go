@@ -13,6 +13,11 @@ func monitorMemoryEnabled(handler http.Handler) bool {
 	return ok && s != nil && s.ContainerMemoryEnabled()
 }
 
+func monitorMetricsEnabled(handler http.Handler) bool {
+	s, ok := handler.(*hostagent.Server)
+	return ok && s != nil && s.ContainerMetricsEnabled()
+}
+
 // This metadata document describes configured routes, not execution outcomes or
 // authority granted to its reader. Monitor and deployment credentials stay separate.
 func writeHTTPSCapabilities(w http.ResponseWriter, backends []http.Handler, deployEnabled bool, grants httpsDeployGrants) {
@@ -33,8 +38,11 @@ func writeHTTPSCapabilities(w http.ResponseWriter, backends []http.Handler, depl
 	monitor := []string{"capabilities", "inspect", "inventory", "logs", "session"}
 	if monitorMemoryEnabled(backends[httpsMonitor]) {
 		monitor = append(monitor, hostagent.ContainerMemoryCapability)
-		sort.Strings(monitor)
 	}
+	if monitorMetricsEnabled(backends[httpsMonitor]) {
+		monitor = append(monitor, hostagent.ContainerMetricsCapability)
+	}
+	sort.Strings(monitor)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(struct {

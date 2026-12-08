@@ -45,6 +45,7 @@ type Config struct {
 	InspectBackend                     InspectBackend
 	LogsBackend                        LogsBackend
 	ContainerMemory                    ContainerMemoryBackend
+	ContainerMetrics                   ContainerMetricsBackend
 }
 type Server struct {
 	c                      Config
@@ -176,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, "", 400, "INVALID_REQUEST", "Invalid request.", false)
 		return
 	}
-	if r.Method != "POST" || r.URL.RawQuery != "" || r.URL.Path != "/v1/session" && r.URL.Path != "/v1/inventory" && r.URL.Path != "/v1/inspect" && r.URL.Path != "/v1/logs" && r.URL.Path != "/v1/reveal" && r.URL.Path != ContainerMemoryPath {
+	if r.Method != "POST" || r.URL.RawQuery != "" || r.URL.Path != "/v1/session" && r.URL.Path != "/v1/inventory" && r.URL.Path != "/v1/inspect" && r.URL.Path != "/v1/logs" && r.URL.Path != "/v1/reveal" && r.URL.Path != ContainerMemoryPath && r.URL.Path != ContainerMetricsPath {
 		fail(w, id, 400, "INVALID_REQUEST", "Invalid request.", false)
 		return
 	}
@@ -193,7 +194,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var maxBody int64 = 32768
-	if r.URL.Path == ContainerMemoryPath {
+	if r.URL.Path == ContainerMemoryPath || r.URL.Path == ContainerMetricsPath {
 		maxBody = 128
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
@@ -225,8 +226,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.reveal(w, r, id, body)
 		return
 	}
-	if r.URL.Path == ContainerMemoryPath && s.ContainerMemoryEnabled() {
-		s.containerMemory(w, r, id, body)
+	if r.URL.Path == ContainerMemoryPath && s.ContainerMemoryEnabled() || r.URL.Path == ContainerMetricsPath && s.ContainerMetricsEnabled() {
+		s.containerStats(w, r, id, body)
 		return
 	}
 	if r.URL.Path != "/v1/session" {

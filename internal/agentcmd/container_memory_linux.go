@@ -35,15 +35,38 @@ func configureMonitorMemory(c *hostagent.Config, socket string) {
 		c.ContainerMemory = func(ctx context.Context, id string) (hostagent.ContainerMemory, error) {
 			return observeContainerMemory(ctx, socket, daemonID, id)
 		}
+		c.ContainerMetrics = func(ctx context.Context, id string) (hostagent.ContainerMetrics, error) {
+			return observeContainerMetrics(ctx, socket, daemonID, id)
+		}
 	}
 }
 
-// observeContainerMemory qualifies all reads on a single Unix connection. A
-// transport may attempt to redial on a closed keep-alive connection; the atomic
-// gate makes every such attempt fail before touching a socket.
 func observeContainerMemory(ctx context.Context, socket, daemonID, id string) (containerMemory, error) {
+	return observeContainerStats(ctx, socket, daemonID, id, func(read time.Time, body json.RawMessage) (containerMemory, error) {
+		var stats struct {
+			Memory struct {
+				Usage *uint64 `json:"usage"`
+			} `json:"memory_stats"`
+		}
+		if json.Unmarshal(body, &stats) != nil || stats.Memory.Usage == nil {
+			return containerMemory{}, errMemoryUnavailable
+		}
+		return containerMemory{ObservedAt: read, UsageBytes: *stats.Memory.Usage}, nil
+	})
+}
+
+func observeContainerMetrics(ctx context.Context, socket, daemonID, id string) (hostagent.ContainerMetrics, error) {
+	return observeContainerStats(ctx, socket, daemonID, id, func(read time.Time, body json.RawMessage) (hostagent.ContainerMetrics, error) {
+		return hostagent.ContainerMetrics{ObservedAt: read, ContainerMetricValues: projectContainerMetricValues(body)}, nil
+	})
+}
+
+// observeContainerStats qualifies all reads on a single Unix connection. The
+// atomic gate rejects any attempt to reconnect after a closed connection.
+func observeContainerStats[T any](ctx context.Context, socket, daemonID, id string, project func(time.Time, json.RawMessage) (T, error)) (T, error) {
+	var zero T
 	if !memoryID.MatchString(id) || daemonID == "" {
-		return containerMemory{}, errMemoryUnavailable
+		return zero, errMemoryUnavailable
 	}
 	ctx, cancel := context.WithTimeout(ctx, hostagent.ContainerMemoryTimeout)
 	defer cancel()
@@ -92,41 +115,45 @@ func observeContainerMemory(ctx context.Context, socket, daemonID, id string) (c
 	}
 	var info struct{ ID string }
 	if err := read("/info", &info); err != nil {
-		return containerMemory{}, err
+		return zero, err
 	}
 	if info.ID == "" {
-		return containerMemory{}, errMemoryUnavailable
+		return zero, errMemoryUnavailable
 	}
 	if info.ID != daemonID {
-		return containerMemory{}, errMemoryBinding
+		return zero, errMemoryBinding
 	}
 	var inspected struct {
 		ID     string `json:"Id"`
 		Config struct{ Labels map[string]string }
 	}
 	if err := read(fmt.Sprintf("/containers/%s/json", id), &inspected); err != nil {
-		return containerMemory{}, err
+		return zero, err
 	}
 	labels := inspected.Config.Labels
 	if inspected.ID != id || labels["dill.managed"] != "true" || labels["dill.stack"] == "" || labels["dill.service"] == "" {
-		return containerMemory{}, errMemoryNotFound
-	}
-	var stats struct {
-		ID     string    `json:"id"`
-		Read   time.Time `json:"read"`
-		Memory struct {
-			Usage *uint64 `json:"usage"`
-		} `json:"memory_stats"`
+		return zero, errMemoryNotFound
 	}
 	// Docker's one-shot fast path can omit the response ID. The normal
 	// non-streaming response includes the ID from the collector, which we check.
-	if err := read(fmt.Sprintf("/containers/%s/stats?stream=0", id), &stats); err != nil {
-		return containerMemory{}, err
+	var body json.RawMessage
+	if err := read(fmt.Sprintf("/containers/%s/stats?stream=0", id), &body); err != nil {
+		return zero, err
+	}
+	var stats struct {
+		ID   string    `json:"id"`
+		Read time.Time `json:"read"`
+	}
+	if json.Unmarshal(body, &stats) != nil || stats.ID != id || stats.Read.IsZero() {
+		return zero, errMemoryUnavailable
 	}
 	now := time.Now()
-	if ctx.Err() != nil || stats.ID != id || stats.Memory.Usage == nil || stats.Read.IsZero() ||
-		stats.Read.Before(now.Add(-5*time.Second)) || stats.Read.After(now.Add(time.Second)) {
-		return containerMemory{}, errMemoryUnavailable
+	if ctx.Err() != nil || stats.Read.Before(now.Add(-5*time.Second)) || stats.Read.After(now.Add(time.Second)) {
+		return zero, errMemoryUnavailable
 	}
-	return containerMemory{ObservedAt: stats.Read.UTC(), UsageBytes: *stats.Memory.Usage}, nil
+	result, err := project(stats.Read.UTC(), body)
+	if ctx.Err() != nil || stats.Read.Before(time.Now().Add(-5*time.Second)) {
+		return zero, errMemoryUnavailable
+	}
+	return result, err
 }
