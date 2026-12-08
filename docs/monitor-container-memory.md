@@ -17,7 +17,7 @@ Synthetic successful data inside the existing `brine.agent.read/1` envelope:
 ```json
 {
   "containerId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "observedAt": "2026-12-07T00:00:00.000Z",
+  "observedAt": "2026-12-07T00:00:00Z",
   "memoryUsageBytes": 0
 }
 ```
@@ -26,7 +26,7 @@ Synthetic successful data inside the existing `brine.agent.read/1` envelope:
 
 ## Acquisition and failure
 
-One in-flight acquisition per agent without a queue; a busy response carries `429` / `BUSY`. Use one shared acquisition deadline of one second. No implicit retry, no follow or stream. At most three sequential native requests: daemon identity, exact-ID ownership inspect, and one non-streaming stats request. All must use the same verified local connection; if it closes or a stage cannot prove its binding, fail rather than redial for the remainder of the acquisition. Cap total upstream body bytes at 2 MiB and require complete, strictly parsed responses. Return generic failures only; never return daemon responses, labels, env, paths, mounts or IDs other than the requested verified container ID. Inspect is used solely for scope and immutable identity; verify the independent ID in the stats reply. Return a sample only if its engine timestamp is at most five seconds old and at most one second in the future relative to agent time at completion. Release/close the native connection even on cancellation or overload; no goroutine may retain it after admission is released.
+One in-flight acquisition per agent without a queue; a busy response carries `429` / `BUSY`. Use one shared acquisition deadline of 3.5 seconds. Docker's `stream=0` waits for two collector ticks (approximately one second each) and includes the independently stamped ID. The `one-shot=1` fast path can omit the ID on successful replies in Docker v25 and v28, so it is not used. No implicit retry, no follow or stream. At most three sequential native requests: daemon identity, exact-ID ownership inspect, and one non-streaming stats request. All must use the same verified local connection; if it closes or a stage cannot prove its binding, fail rather than redial for the remainder of the acquisition. Cap total upstream body bytes at 2 MiB and require complete, strictly parsed responses. Return generic failures only; never return daemon responses, labels, env, paths, mounts or IDs other than the requested verified container ID. Inspect is used solely for scope and immutable identity; verify the independent ID in the stats reply. Return a sample only if its engine timestamp is at most five seconds old and at most one second in the future relative to agent time at completion. Release/close the native connection even on cancellation or overload; no goroutine may retain it after admission is released.
 
 | Outcome | Response |
 | --- | --- |

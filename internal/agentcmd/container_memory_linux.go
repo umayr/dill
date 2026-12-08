@@ -45,7 +45,7 @@ func observeContainerMemory(ctx context.Context, socket, daemonID, id string) (c
 	if !memoryID.MatchString(id) || daemonID == "" {
 		return containerMemory{}, errMemoryUnavailable
 	}
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hostagent.ContainerMemoryTimeout)
 	defer cancel()
 	var dialed atomic.Bool
 	transport := &http.Transport{
@@ -118,7 +118,9 @@ func observeContainerMemory(ctx context.Context, socket, daemonID, id string) (c
 			Usage *uint64 `json:"usage"`
 		} `json:"memory_stats"`
 	}
-	if err := read(fmt.Sprintf("/containers/%s/stats?stream=0&one-shot=1", id), &stats); err != nil {
+	// Docker's one-shot fast path can omit the response ID. The normal
+	// non-streaming response includes the ID from the collector, which we check.
+	if err := read(fmt.Sprintf("/containers/%s/stats?stream=0", id), &stats); err != nil {
 		return containerMemory{}, err
 	}
 	now := time.Now()

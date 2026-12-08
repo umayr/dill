@@ -12,6 +12,9 @@ import (
 const ContainerMemoryPath = "/v1/container-memory"
 const ContainerMemoryCapability = "container-memory-v1"
 
+// Docker's non-streaming stats waits for two collector ticks (~1s each).
+const ContainerMemoryTimeout = 3500 * time.Millisecond
+
 var (
 	ErrMemoryBinding = errors.New("memory engine binding changed")
 	ErrMemoryLimit   = errors.New("memory acquisition limit exceeded")
@@ -45,7 +48,7 @@ func (s *Server) containerMemory(w http.ResponseWriter, r *http.Request, id stri
 		fail(w, id, 429, "BUSY", "Memory acquisition busy.", true)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), ContainerMemoryTimeout)
 	defer cancel()
 	m, err := s.c.ContainerMemory(ctx, request.ContainerID)
 	now := time.Now()

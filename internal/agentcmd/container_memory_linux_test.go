@@ -74,8 +74,8 @@ func TestObserveContainerMemory(t *testing.T) {
 						}
 						_ = json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": map[string]any{"Labels": map[string]string{"dill.managed": managed, "dill.stack": "stack", "dill.service": "app"}}})
 					case "/containers/" + id + "/stats":
-						if r.URL.RawQuery != "stream=0&one-shot=1" {
-							t.Error("request was not one-shot")
+						if r.URL.RawQuery != "stream=0" {
+							t.Error("request was not a single non-streaming read")
 						}
 						if tc.name == "oversize" {
 							_, _ = w.Write([]byte(strings.Repeat(" ", memoryUpstreamLimit+1)))
