@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""Exercise the combined binary's prepared HTTPS path on hosted native Docker."""
+
+import base64
+import hashlib
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+JOURNAL = "X-Dill-Journal-Id"
+SOCKET = "/var/run/docker.sock"
+IDS = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def main():
+    require(sys.platform == "linux" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+            and os.environ.get("DILL_TEST_PREPARED_HTTPS") == "1", "requires disposable hosted Linux")
+    daemon = os.environ["DILL_ALPHA_EXPECTED_DAEMON_ID"]
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9:-]{7,127}", daemon), "invalid enrolled Docker identity")
+    dill, pkl = (str(Path(p).resolve(strict=True)) for p in sys.argv[1:])
+    schema = Path(__file__).resolve().parent.parent.joinpath("dill.pkl").read_bytes()
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory(prefix="dill-prepared-https-", dir=os.environ["RUNNER_TEMP"]) as work:
+        root = Path(work)
+        stage, catalog, coordination, history, candidates, auth, docker_cfg, missing = [
+            root / name for name in ("stage", "catalog", "coordination", "history", "candidates", "auth", "docker", "missing")
+        ]
+        for child in (stage, catalog, coordination, history, candidates, auth, docker_cfg, missing):
+            child.mkdir(mode=0o700)
+        clean_env = {"PATH": "/usr/bin:/bin", "HOME": work}
+
+        def docker(*args):
+            done = subprocess.run(["/usr/bin/docker", "--config", str(docker_cfg), "--host", "unix://" + SOCKET, *args],
+                                  env=clean_env, timeout=90, check=False, capture_output=True, text=True)
+            require(done.returncode == 0, f"Docker fixture command failed: {args[0]} {args[1]}")
+            return done.stdout.strip()
+
+        require(docker("info", "--format", "{{.ID}}") == daemon, "Docker identity differs from pre-checkout enrollment")
+        stack = "dillhttps" + secrets.token_hex(8)
+        name = stack + "_web"
+        agent = None
+        monitor_dir = root / "monitor"
+        subprocess.run([dill, "agent", "init-https", "--dir", str(monitor_dir)], env=clean_env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=10)
+        deploy_file = auth / "deploy-token"
+        deploy_file.write_text(secrets.token_urlsafe(32) + "\n", encoding="ascii")
+        deploy = deploy_file.read_text().strip()
+        monitor = (monitor_dir / "token").read_text().strip()
+        cert_path = monitor_dir / "tls-cert.pem"
+        expected_cert = ssl.PEM_cert_to_DER_cert(cert_path.read_text())
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # The fixture's generated certificate has no DNS name; use only this
+        # exact trust anchor plus an explicit leaf check before sending tokens.
+        tls.check_hostname = False
+        tls.load_verify_locations(cafile=str(cert_path))
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        base = [dill, "agent", "--https-listen", f"127.0.0.1:{port}", "--https-dir", str(monitor_dir),
+                "--https-deploy-token-file", str(deploy_file), "--engine-socket", SOCKET, "--daemon-id", daemon,
+                "--engine-id", str(uuid.uuid4()), "--generation", "1", "--https-staging-root", str(stage),
+                "--https-staging-catalog", str(catalog), "--https-preview-state", str(coordination), "--https-preview-pkl", pkl]
+        ordinary = ["stage", "manifest", "preview", "journal", "status", "journal-apply"]
+        prepared = ["stage", "manifest", "preview", "journal", "status", "candidate-prepare", "candidate-apply"]
+
+        def command(is_prepared, journal_dir):
+            args = base + ["--https-apply-state", str(journal_dir)]
+            if is_prepared:
+                args += ["--https-prepared-store", str(candidates)]
+            for grant in prepared if is_prepared else ordinary:
+                args += ["--https-deploy-grant", grant]
+            return args
+
+        def request(method, path, token, data=None, journal=None, discard=False):
+            conn = http.client.HTTPSConnection("127.0.0.1", port, context=tls, timeout=45)
+            try:
+                conn.connect()
+                require(conn.sock.getpeercert(binary_form=True) == expected_cert, "unexpected loopback TLS leaf")
+                # The server permits 30s of verification plus five minutes of
+                # admitted work. Keep the short timeout for every other call.
+                if method == "POST" and path in ("/v1/deploy/journal-apply", "/v1/deploy/candidate-apply"):
+                    conn.sock.settimeout(365)
+                headers = {"Authorization": "Bearer " + token}
+                if journal is not None:
+                    headers[JOURNAL] = journal
+                body = None
+                if data is not None:
+                    headers["Content-Type"] = "application/json"
+                    body = json.dumps(data, separators=(",", ":")).encode()
+                conn.request(method, path, body=body, headers=headers)
+                response = conn.getresponse()
+                return response.status, response.headers, b"" if discard else response.read(2 << 20)
+            finally:
+                conn.close()
+
+        def expect(method, path, token, code, data=None, journal=None, discard=False):
+            status, headers, body = request(method, path, token, data, journal, discard)
+            require(status == code, f"{method} {path} gave {status}, expected {code}")
+            require(headers.get("Cache-Control") == "no-store", "agent response not no-store")
+            return headers, json.loads(body) if body and code < 300 else None
+
+        def start(is_prepared):
+            nonlocal agent
+            log = root / "agent.stderr"
+            with log.open("wb") as stderr:
+                agent = subprocess.Popen(command(is_prepared, history), env=clean_env, stdout=subprocess.DEVNULL, stderr=stderr)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if agent.poll() is not None:
+                    # Launcher diagnostics are fixed and do not contain fixture tokens.
+                    raise RuntimeError("agent startup failed: " + log.read_text()[:500])
+                try:
+                    _, caps = expect("GET", "/v1/capabilities", monitor, 200)
+                    require(caps["deployment_grants"] == sorted(prepared if is_prepared else ordinary), "wrong configured grant set")
+                    return
+                except (ConnectionRefusedError, ConnectionResetError):
+                    time.sleep(0.05)
+            raise RuntimeError("loopback agent readiness timed out")
+
+        def stop():
+            nonlocal agent
+            if agent is not None:
+                if agent.poll() is None:
+                    agent.terminate()
+                    try:
+                        agent.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        agent.kill()
+                        agent.wait(timeout=5)
+                agent = None
+
+        def image(tag):
+            docker("image", "pull", "docker.io/library/alpine:" + tag)
+            digests = docker("image", "inspect", "--format", "{{range .RepoDigests}}{{println .}}{{end}}", "alpine:" + tag).splitlines()
+            for d in digests:
+                digest = d.split("@", 1)[-1]
+                if re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                    ref = "docker.io/library/alpine@" + digest
+                    return ref, docker("image", "inspect", "--format", "{{.Id}}", ref)
+            raise RuntimeError("Alpine fixture did not resolve to a local digest")
+
+        def upload(ref):
+            src = f'amends "dill.pkl"\nconfig {{ name = "{stack}"; engine = "docker"; services {{ ["web"] {{ image = "{ref}"; pullPolicy = "never" }} }} }}\n'.encode()
+            files = [{"path": path, "bytes": base64.b64encode(data).decode(), "length": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+                     for path, data in (("compose.pkl", src), ("dill.pkl", schema))]
+            _, row = expect("POST", "/v1/snapshots", deploy, 201, {"schema": "dill.snapshot.v1", "entrypoint": "compose.pkl", "files": files})
+            _, detail = expect("GET", "/v1/snapshots/" + row["stage_id"], deploy, 200)
+            return {"stack": stack, "stageId": row["stage_id"], "manifestSha256": detail["manifest_sha256"]}
+
+        def container():
+            got = docker("container", "inspect", "--format", "{{.Id}} {{.Image}}", name).split()
+            require(len(got) == 2 and IDS.fullmatch(got[0]), "missing exact fixture container")
+            return got
+
+        try:
+            old_ref, old_image = image("3.19")
+            new_ref, new_image = image("3.20")
+            require(old_ref != new_ref and old_image != new_image, "fixture must replace actual image content")
+            start(False)
+            _, value = expect("GET", "/v1/deploy/journal", deploy, 200)
+            journal = value["journalId"]
+            old_src = upload(old_ref)
+            headers, view = expect("POST", "/v1/deploy/preview", deploy, 200, old_src, journal)
+            require(headers.get("X-Dill-Deployment-Mode") == "create", "seed did not qualify as create")
+            before = secrets.token_hex(16)
+            print("prepared HTTPS phase: ordinary managed seed", flush=True)
+            try:
+                _, seed = expect("POST", "/v1/deploy/journal-apply", deploy, 200,
+                                 old_src | {"selectionDigest": view["selectionDigest"], "requestId": before, "confirm": "create"}, journal)
+            except TimeoutError:
+                # Observe only the original request. A timeout is not a signal
+                # to seed a second time or continue from guessed ownership.
+                try:
+                    status, _, body = request("GET", "/v1/deploy/operations/" + before, deploy, journal=journal)
+                    state = json.loads(body).get("state") if status == 200 else "unavailable"
+                    print(f"original seed after timeout: HTTP {status}, state {state}", flush=True)
+                except (OSError, ValueError, http.client.HTTPException):
+                    print("original seed after timeout: status unavailable", flush=True)
+                raise
+            require(seed["requestId"] == before and seed["state"] == "succeeded", "seed did not establish managed ownership")
+            old_id, seen_old_image = container()
+            require(seen_old_image == old_image, "wrong managed seed image")
+            net_id = docker("network", "inspect", "--format", "{{.Id}}", stack)
+            stop()
+            start(True)
+            print("prepared HTTPS phase: capture and reviewed apply", flush=True)
+            new_src = upload(new_ref)
+            headers, view = expect("POST", "/v1/deploy/preview", deploy, 200, new_src, journal)
+            require(headers.get("X-Dill-Prior-Request") == before, "preview did not retain the journal predecessor")
+            prep = new_src | {"selectionDigest": view["selectionDigest"], "priorRequestId": before}
+            expect("POST", "/v1/deploy/candidates", monitor, 403, prep, journal)
+            expect("POST", "/v1/deploy/candidates", deploy, 409, prep)
+            expect("POST", "/v1/deploy/candidates", deploy, 409, prep | {"selectionDigest": "sha256:" + "0" * 64}, journal)
+            _, review = expect("POST", "/v1/deploy/candidates", deploy, 200, prep, journal)
+            require(review["journalId"] == journal and review["priorRequestId"] == before
+                    and review["actions"] == [{"service": "web", "action": "recreate", "image": new_ref}], "wrong prepared review")
+            require(container() == [old_id, old_image], "prepare mutated managed container")
+            request_id = secrets.token_hex(16)
+            apply = {"candidateDigest": review["candidateDigest"], "confirm": "apply-reviewed-candidate", "requestId": request_id}
+            expect("POST", "/v1/deploy/checked-apply", deploy, 403, apply, journal)
+            expect("POST", "/v1/deploy/candidate-apply", monitor, 403, apply, journal)
+            expect("POST", "/v1/deploy/candidate-apply", deploy, 400, apply | {"confirm": "update"}, journal)
+            # Allow the header to arrive, then discard the execution report.
+            # This is lost outcome observation, not a crash after engine effect.
+            expect("POST", "/v1/deploy/candidate-apply", deploy, 200, apply, journal, discard=True)
+            changed, seen_new_image = container()
+            require(changed != old_id and seen_new_image == new_image, "prepared apply did not replace exact image")
+            stop()
+            denied = subprocess.run(command(True, missing), env=clean_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=10, check=False)
+            require(denied.returncode != 0 and not list(missing.iterdir()), "missing journal was replaced or startup did not fail closed")
+            start(True)
+            path = "/v1/deploy/operations/" + request_id
+            expect("GET", path, deploy, 409)
+            _, status = expect("GET", path, deploy, 200, journal=journal)
+            require(status["requestId"] == request_id and status["state"] == "succeeded" and status["effects"] == "complete", "exact terminal request was not recovered")
+            expect("POST", "/v1/deploy/candidate-apply", deploy, 409, apply | {"requestId": secrets.token_hex(16)}, journal)
+            require(container() == [changed, new_image] and docker("network", "inspect", "--format", "{{.Id}}", stack) == net_id,
+                    "restart, status or refused replay changed resource identity")
+            print("prepared HTTPS: reviewed exact digest, replaced pinned image, recovered original request after restart, refused replay and missing journal")
+        finally:
+            stop()
+            for kind in ("container", "network"):
+                extra = ("--all",) if kind == "container" else ()
+                matches = docker(kind, "ls", *extra, "--quiet", "--no-trunc", "--filter", "label=dill.stack=" + stack)
+                for resource in matches.splitlines():
+                    require(IDS.fullmatch(resource), "refusing ambiguous fixture cleanup identity")
+                    docker(kind, "rm", *(('--force',) if kind == "container" else ()), resource)
+
+
+if __name__ == "__main__":
+    main()

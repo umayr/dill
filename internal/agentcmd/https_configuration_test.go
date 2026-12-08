@@ -16,21 +16,24 @@ func TestDeployGrantsRequireConfiguredBackend(t *testing.T) {
 		}
 		t.Run(route.grant, func(t *testing.T) {
 			grants := httpsDeployGrants{route.grant: true}
-			if checkDeployGrantBackends(grants, false, false, false) == nil {
+			if checkDeployGrantBackends(grants, false, false, false, false) == nil {
 				t.Fatal("missing backend accepted")
 			}
-			if checkDeployGrantBackends(grants, true, false, false) == nil && route.backend != httpsStaging {
+			if checkDeployGrantBackends(grants, true, false, false, false) == nil && route.backend != httpsStaging {
 				t.Fatal("staging expanded grant")
 			}
-			if checkDeployGrantBackends(grants, true, true, false) == nil && route.backend == httpsApply {
+			if checkDeployGrantBackends(grants, true, true, false, false) == nil && route.backend == httpsApply {
 				t.Fatal("preview expanded apply authority")
 			}
 			minimumPreview := route.backend == httpsPreview || route.backend == httpsApply
 			minimumApply := route.backend == httpsApply
-			if e := checkDeployGrantBackends(grants, true, minimumPreview, minimumApply); e != nil {
+			if preparedPath(route.path) && checkDeployGrantBackends(grants, true, true, true, false) == nil {
+				t.Fatal("ordinary backend activated prepared grant")
+			}
+			if e := checkDeployGrantBackends(grants, true, minimumPreview, minimumApply, preparedPath(route.path)); e != nil {
 				t.Fatal("minimum valid backend rejected", e)
 			}
-			if e := checkDeployGrantBackends(grants, true, true, true); e != nil {
+			if e := checkDeployGrantBackends(grants, true, true, true, true); e != nil {
 				t.Fatal(e)
 			}
 		})

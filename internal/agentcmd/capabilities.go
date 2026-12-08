@@ -20,6 +20,9 @@ func writeHTTPSCapabilities(w http.ResponseWriter, backends []http.Handler, depl
 	seen := map[string]bool{}
 	if deployEnabled {
 		for _, route := range httpsRoutes {
+			if preparedPath(route.path) && !preparedHTTPSAvailable(backends[route.backend], route.path) {
+				continue
+			}
 			if route.backend != httpsMonitor && backends[route.backend] != nil && grants[route.grant] && !seen[route.grant] {
 				deployment = append(deployment, route.grant)
 				seen[route.grant] = true

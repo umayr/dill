@@ -44,6 +44,7 @@ func validDeploymentStatus(r deploymentStatus) bool {
 type applyEndpoint struct {
 	previewEndpoint
 	broker           *brokerEndpoint
+	prepared         *preparedApplier
 	history          *deploymentHistory
 	down             func(context.Context, string, string) (preflight.Result, error)
 	apply            func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource)
@@ -133,7 +134,7 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	journal := r.Header.Values(journalHeader)
 	checked := r.URL.Path == "/v1/deploy/checked-apply"
 	fence := r.URL.Path == "/v1/deploy/fence"
-	bound := checked || fence || r.URL.Path == "/v1/deploy/journal-apply" || lifecyclePath(r.URL.Path) != ""
+	bound := checked || fence || preparedPath(r.URL.Path) || r.URL.Path == "/v1/deploy/journal-apply" || lifecyclePath(r.URL.Path) != ""
 	if (bound || len(journal) != 0) && (len(journal) != 1 || !validApplyID(journal[0]) || journal[0] != h.history.journal) {
 		http.Error(w, "deployment journal does not match", http.StatusConflict)
 		return
@@ -179,6 +180,9 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case preparedCandidatesPath, preparedApplyPath:
+		h.servePrepared(w, r)
+		return
 	case "/v1/deploy/preview", "/v1/deploy/remove-preview":
 		h.review(w, r)
 		return
@@ -189,9 +193,17 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		status, ok := h.history.status(id)
-		if !ok {
+		status, found, prepared, available := h.history.lookupStatus(id)
+		if !available {
+			http.Error(w, "deployment journal outcome unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !found {
 			http.NotFound(w, r)
+			return
+		}
+		if prepared && len(journal) != 1 {
+			http.Error(w, "deployment journal does not match", http.StatusConflict)
 			return
 		}
 		writeDeploymentStatus(w, status)

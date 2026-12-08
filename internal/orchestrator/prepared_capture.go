@@ -1,6 +1,7 @@
 package orchestrator
 
 import (
+	"context"
 	"strings"
 	"sync"
 )
@@ -19,6 +20,15 @@ type PreparedImage struct {
 // without an installed restriction retain their existing behavior.
 type PreparedImageEnforcer interface {
 	EnforcePreparedImages(map[string]PreparedImage) error
+}
+
+type savedReplacementStartKey struct{}
+
+// WithSavedReplacementStart opts into retaining a newly created container when
+// start is uncertain. Docker accepts it only for the native disposable profile
+// with a compared image constraint. It is not an admission or policy grant.
+func WithSavedReplacementStart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, savedReplacementStartKey{}, true)
 }
 
 type preparedImageConstraint struct {

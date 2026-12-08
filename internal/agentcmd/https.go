@@ -56,6 +56,8 @@ var httpsRoutes = [...]struct {
 	{http.MethodPost, "/v1/deploy/apply", "apply", httpsApply},
 	{http.MethodPost, "/v1/deploy/journal-apply", "journal-apply", httpsApply},
 	{http.MethodPost, "/v1/deploy/checked-apply", "checked-apply", httpsApply},
+	{http.MethodPost, preparedCandidatesPath, "candidate-prepare", httpsApply},
+	{http.MethodPost, preparedApplyPath, "candidate-apply", httpsApply},
 	{http.MethodPost, "/v1/deploy/fence", "fence", httpsApply},
 	{http.MethodGet, "/v1/deploy/journal", "journal", httpsApply},
 	{http.MethodPost, "/v1/deploy/remove-preview", "remove-preview", httpsApply},
@@ -126,7 +128,7 @@ func authenticatedHTTPS(monitor, staging, preview, apply http.Handler, monitorTo
 					http.Error(w, "forbidden", http.StatusForbidden)
 					return
 				}
-				if route.path == hostagent.ContainerMemoryPath && !monitorMemoryEnabled(handler) {
+				if route.path == hostagent.ContainerMemoryPath && !monitorMemoryEnabled(handler) || preparedPath(route.path) && !preparedHTTPSAvailable(handler, route.path) {
 					break
 				}
 				if route.path == "/v1/capabilities" {
