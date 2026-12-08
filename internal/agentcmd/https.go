@@ -50,6 +50,7 @@ var httpsRoutes = [...]struct {
 	{http.MethodPost, "/v1/inspect", monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/logs", monitorGrant, httpsMonitor},
 	{http.MethodPost, hostagent.ContainerMemoryPath, monitorGrant, httpsMonitor},
+	{http.MethodPost, hostagent.ContainerMetricsPath, monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/snapshots", "stage", httpsStaging},
 	{http.MethodGet, "/v1/snapshots/", "manifest", httpsStaging},
 	{http.MethodPost, "/v1/deploy/preview", "preview", httpsPreview},
@@ -128,7 +129,7 @@ func authenticatedHTTPS(monitor, staging, preview, apply http.Handler, monitorTo
 					http.Error(w, "forbidden", http.StatusForbidden)
 					return
 				}
-				if route.path == hostagent.ContainerMemoryPath && !monitorMemoryEnabled(handler) || preparedPath(route.path) && !preparedHTTPSAvailable(handler, route.path) {
+				if route.path == hostagent.ContainerMemoryPath && !monitorMemoryEnabled(handler) || route.path == hostagent.ContainerMetricsPath && !monitorMetricsEnabled(handler) || preparedPath(route.path) && !preparedHTTPSAvailable(handler, route.path) {
 					break
 				}
 				if route.path == "/v1/capabilities" {

@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/umayr/dill/internal/hostagent"
 )
 
 func TestObserveContainerMemory(t *testing.T) {
@@ -127,13 +129,13 @@ func TestObserveContainerMemory(t *testing.T) {
 						t.Fatalf("got error %v, want %v", err, want)
 					}
 					if want == nil {
-						if got.ObservedAt.IsZero() || got.CPUBasisPoints != nil || got.NetworkRxBytes == nil || *got.NetworkRxBytes != "0" || got.NetworkTxBytes == nil || *got.NetworkTxBytes != "123" {
+						if got.ObservedAt.IsZero() || got.CPUBasisPoints != nil || got.NetworkRxBytes == nil || *got.NetworkRxBytes != 0 || got.NetworkTxBytes == nil || *got.NetworkTxBytes != 123 {
 							t.Fatalf("invalid metrics observation: %+v", got)
 						}
-						if tc.name == "missing usage" && got.MemoryUsageBytes != nil || tc.name == "zero" && (got.MemoryUsageBytes == nil || *got.MemoryUsageBytes != "0") {
+						if tc.name == "missing usage" && got.MemoryUsageBytes != nil || tc.name == "zero" && (got.MemoryUsageBytes == nil || *got.MemoryUsageBytes != 0) {
 							t.Fatalf("invalid memory reading: %+v", got)
 						}
-					} else if got != (containerMetricsObservation{}) {
+					} else if got != (hostagent.ContainerMetrics{}) {
 						t.Fatal("failure retained a sample")
 					}
 				}

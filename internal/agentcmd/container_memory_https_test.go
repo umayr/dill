@@ -43,7 +43,10 @@ func TestContainerMemoryHTTPS(t *testing.T) {
 	capable := func(h http.Handler) bool {
 		return strings.Contains(call(h, "GET", "/v1/capabilities", monitor, "1", "", "").Body.String(), `"container-memory-v1"`)
 	}
-	if capable(boot()) {
+	metricsCapable := func(h http.Handler) bool {
+		return strings.Contains(call(h, "GET", "/v1/capabilities", monitor, "1", "", "").Body.String(), `"container-metrics-v1"`)
+	}
+	if disabled := boot(); capable(disabled) || metricsCapable(disabled) {
 		t.Fatal("capability advertised without a backend")
 	}
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -63,8 +66,22 @@ func TestContainerMemoryHTTPS(t *testing.T) {
 		}
 		return hostagent.ContainerMemory{ObservedAt: time.Now()}, nil
 	}
+	if metricsCapable(boot()) {
+		t.Fatal("memory support advertises richer metrics")
+	}
+	var metricCalls atomic.Int32
+	cfg.ContainerMetrics = func(_ context.Context, id string) (hostagent.ContainerMetrics, error) {
+		metricCalls.Add(1)
+		if id != cid {
+			t.Error("wrong metrics container ID")
+		}
+		max, zero := ^uint64(0), uint64(0)
+		return hostagent.ContainerMetrics{ObservedAt: time.Now(), ContainerMetricValues: hostagent.ContainerMetricValues{
+			CPUBasisPoints: &zero, MemoryUsageBytes: &max, NetworkTxBytes: &zero,
+		}}, nil
+	}
 	h := boot()
-	if !capable(h) {
+	if !capable(h) || !metricsCapable(h) {
 		t.Fatal("configured monitor capability absent")
 	}
 	nonce := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
@@ -87,11 +104,13 @@ func TestContainerMemoryHTTPS(t *testing.T) {
 		{hostagent.ContainerMemoryPath, monitor, "1", epoch, `{"containerId":"abc","containerId":"abc"}`, 400},
 		{hostagent.ContainerMemoryPath, monitor, "1", epoch, strings.Repeat(" ", 129), 413},
 	} {
-		if got := call(h, "POST", tc.path, tc.token, tc.binding, tc.epoch, tc.body); got.Code != tc.code {
-			t.Errorf("%s: got %d want %d", tc.path, got.Code, tc.code)
+		for _, path := range []string{tc.path, strings.Replace(tc.path, "-memory", "-metrics", 1)} {
+			if got := call(h, "POST", path, tc.token, tc.binding, tc.epoch, tc.body); got.Code != tc.code {
+				t.Errorf("%s: got %d want %d", path, got.Code, tc.code)
+			}
 		}
 	}
-	if calls.Load() != 0 {
+	if calls.Load() != 0 || metricCalls.Load() != 0 {
 		t.Fatal("invalid requests reached acquisition")
 	}
 	read := func() *httptest.ResponseRecorder {
@@ -111,10 +130,29 @@ func TestContainerMemoryHTTPS(t *testing.T) {
 	if busy := read(); busy.Code != 429 || !strings.Contains(busy.Body.String(), `"BUSY"`) {
 		t.Error("parallel acquisition was not refused", busy.Code)
 	}
+	readMetrics := func() *httptest.ResponseRecorder {
+		return call(h, "POST", hostagent.ContainerMetricsPath, monitor, "1", epoch, payload)
+	}
+	if busy := readMetrics(); busy.Code != 429 || metricCalls.Load() != 0 {
+		t.Error("richer metrics did not share the memory admission slot", busy.Code)
+	}
 	if code := <-result; code != 503 {
 		t.Error("deadline did not reject late acquisition", code)
 	}
 	if w = read(); w.Code != 200 || calls.Load() != 3 {
 		t.Error("acquisition not released after deadline", w.Code, calls.Load())
+	}
+	w = readMetrics()
+	if w.Code != 200 || w.Body.Len() > 1024 || w.Header().Get("Cache-Control") != "no-store" || metricCalls.Load() != 1 {
+		t.Fatal("invalid metrics response", w.Code)
+	}
+	var envelope struct{ Data map[string]json.RawMessage }
+	if json.Unmarshal(w.Body.Bytes(), &envelope) != nil || len(envelope.Data) != 6 {
+		t.Fatal("invalid metrics shape")
+	}
+	for key, want := range map[string]string{"containerId": `"` + cid + `"`, "cpuBasisPoints": `0`, "memoryUsageBytes": `"18446744073709551615"`, "networkRxBytes": `null`, "networkTxBytes": `"0"`} {
+		if string(envelope.Data[key]) != want {
+			t.Errorf("metrics %s: got %s want %s", key, envelope.Data[key], want)
+		}
 	}
 }

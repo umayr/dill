@@ -35,6 +35,9 @@ func configureMonitorMemory(c *hostagent.Config, socket string) {
 		c.ContainerMemory = func(ctx context.Context, id string) (hostagent.ContainerMemory, error) {
 			return observeContainerMemory(ctx, socket, daemonID, id)
 		}
+		c.ContainerMetrics = func(ctx context.Context, id string) (hostagent.ContainerMetrics, error) {
+			return observeContainerMetrics(ctx, socket, daemonID, id)
+		}
 	}
 }
 
@@ -52,14 +55,9 @@ func observeContainerMemory(ctx context.Context, socket, daemonID, id string) (c
 	})
 }
 
-type containerMetricsObservation struct {
-	ObservedAt time.Time
-	containerMetricValues
-}
-
-func observeContainerMetrics(ctx context.Context, socket, daemonID, id string) (containerMetricsObservation, error) {
-	return observeContainerStats(ctx, socket, daemonID, id, func(read time.Time, body json.RawMessage) (containerMetricsObservation, error) {
-		return containerMetricsObservation{ObservedAt: read, containerMetricValues: projectContainerMetricValues(body)}, nil
+func observeContainerMetrics(ctx context.Context, socket, daemonID, id string) (hostagent.ContainerMetrics, error) {
+	return observeContainerStats(ctx, socket, daemonID, id, func(read time.Time, body json.RawMessage) (hostagent.ContainerMetrics, error) {
+		return hostagent.ContainerMetrics{ObservedAt: read, ContainerMetricValues: projectContainerMetricValues(body)}, nil
 	})
 }
 

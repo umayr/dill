@@ -3,19 +3,12 @@ package agentcmd
 import (
 	"bytes"
 	"encoding/json"
+	"github.com/umayr/dill/internal/hostagent"
 	"math/bits"
-	"strconv"
 )
 
 const maxMetricInterfaces = 64
 const maxSafeMetricInteger = 1<<53 - 1
-
-type containerMetricValues struct {
-	CPUBasisPoints   *uint64 `json:"cpuBasisPoints"`
-	MemoryUsageBytes *string `json:"memoryUsageBytes"`
-	NetworkRxBytes   *string `json:"networkRxBytes"`
-	NetworkTxBytes   *string `json:"networkTxBytes"`
-}
 
 type metricCPUStats struct {
 	CPUUsage struct {
@@ -27,7 +20,7 @@ type metricCPUStats struct {
 
 // projectContainerMetricValues only interprets values. The caller must enforce
 // the upstream byte limit and independently verify container identity and time.
-func projectContainerMetricValues(body []byte) containerMetricValues {
+func projectContainerMetricValues(body []byte) hostagent.ContainerMetricValues {
 	var stats struct {
 		CPU      json.RawMessage `json:"cpu_stats"`
 		Previous json.RawMessage `json:"precpu_stats"`
@@ -35,9 +28,9 @@ func projectContainerMetricValues(body []byte) containerMetricValues {
 		Networks json.RawMessage `json:"networks"`
 	}
 	if json.Unmarshal(body, &stats) != nil {
-		return containerMetricValues{}
+		return hostagent.ContainerMetricValues{}
 	}
-	var values containerMetricValues
+	var values hostagent.ContainerMetricValues
 	var cpu, prev metricCPUStats
 	if json.Unmarshal(stats.CPU, &cpu) == nil && json.Unmarshal(stats.Previous, &prev) == nil {
 		values.CPUBasisPoints = metricCPUPercent(cpu, prev)
@@ -47,7 +40,7 @@ func projectContainerMetricValues(body []byte) containerMetricValues {
 	}
 	if json.Unmarshal(stats.Memory, &memory) == nil {
 		if value, ok := metricUint(memory.Usage); ok {
-			values.MemoryUsageBytes = metricDecimal(value)
+			values.MemoryUsageBytes = &value
 		}
 	}
 	values.NetworkRxBytes, values.NetworkTxBytes = metricNetworkBytes(stats.Networks)
@@ -61,11 +54,6 @@ func metricUint(raw json.RawMessage) (uint64, bool) {
 		return 0, false
 	}
 	return *value, true
-}
-
-func metricDecimal(value uint64) *string {
-	text := strconv.FormatUint(value, 10)
-	return &text
 }
 
 func metricCPUPercent(cpu, prev metricCPUStats) *uint64 {
@@ -97,7 +85,7 @@ func metricCPUPercent(cpu, prev metricCPUStats) *uint64 {
 	return &result
 }
 
-func metricNetworkBytes(raw json.RawMessage) (rx, tx *string) {
+func metricNetworkBytes(raw json.RawMessage) (rx, tx *uint64) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	if open, err := dec.Token(); err != nil || open != json.Delim('{') {
 		return nil, nil
@@ -136,10 +124,10 @@ func metricNetworkBytes(raw json.RawMessage) (rx, tx *string) {
 		return nil, nil
 	}
 	if rxOK {
-		rx = metricDecimal(rxTotal)
+		rx = &rxTotal
 	}
 	if txOK {
-		tx = metricDecimal(txTotal)
+		tx = &txTotal
 	}
 	return rx, tx
 }
