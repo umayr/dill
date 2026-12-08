@@ -22,7 +22,7 @@ import (
 // check expiry, policy, stage and the exact journal predecessor. Its return
 // value is not an execution authorization.
 func RevalidateNativeDockerUpdate(ctx context.Context, target *coordination.Target, update BoundUpdate, owned operation.ManagedExpectation) error {
-	if !update.valid() || !matchesNativeTarget(target, update.Target) || !matchesPreparedOwnership(update, owned) {
+	if !matchesNativeTarget(target, update.Target) || !update.MatchesOwnership(owned) {
 		return ErrEvidence
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -87,8 +87,9 @@ func VerifyNativeDockerReplacements(ctx context.Context, target *coordination.Ta
 	return owned, nil
 }
 
-func matchesPreparedOwnership(update BoundUpdate, owned operation.ManagedExpectation) bool {
-	if owned.Mode != "update" || len(owned.Resources) != len(update.Replacements)+1 || !owned.Valid() {
+// MatchesOwnership checks the entire saved scope against trusted journal rows.
+func (update BoundUpdate) MatchesOwnership(owned operation.ManagedExpectation) bool {
+	if !update.valid() || owned.Mode != "update" || len(owned.Resources) != len(update.Replacements)+1 || !owned.Valid() {
 		return false
 	}
 	containers := make(map[string]string, len(update.Replacements))

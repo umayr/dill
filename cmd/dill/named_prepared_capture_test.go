@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,10 +13,11 @@ import (
 	"github.com/umayr/dill/internal/coordination"
 	"github.com/umayr/dill/internal/operation"
 	"github.com/umayr/dill/internal/preflight"
+	"github.com/umayr/dill/internal/prepared"
 )
 
 func TestNamedPreparedCaptureKeepsPreviewAndEvidenceOnOneInvocation(t *testing.T) {
-	for _, variant := range []string{"exact", "explicit unix scheme", "changed owner", "unsafe input", "terminal write fails"} {
+	for _, variant := range []string{"exact", "private child", "explicit unix scheme", "changed owner", "unsafe input", "terminal write fails"} {
 		t.Run(variant, func(t *testing.T) {
 			f := newCoordinatedDocker(t, true)
 			cfg := syntheticConfig()
@@ -64,8 +66,25 @@ func TestNamedPreparedCaptureKeepsPreviewAndEvidenceOnOneInvocation(t *testing.T
 				}
 				t.Cleanup(func() { finishNamedSession = saved })
 			}
-			bound, err := captureNamedPreparedUpdate(context.Background(), a, owned)
-			ok := variant == "exact" || variant == "explicit unix scheme"
+			var bound prepared.BoundUpdate
+			var err error
+			if variant == "private child" {
+				in, err := prepared.EncodeCaptureOwnership(owned)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				if err := runPreparedCaptureChild(context.Background(), a, bytes.NewReader(in), &out); err != nil {
+					t.Fatal(err)
+				}
+				bound, err = prepared.DecodeCaptureUpdate(out.Bytes())
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				bound, err = captureNamedPreparedUpdate(context.Background(), a, owned)
+			}
+			ok := variant == "exact" || variant == "private child" || variant == "explicit unix scheme"
 			if ok {
 				if err != nil || len(bound.Replacements) != 1 || !preflight.ValidDigest(bound.SelectionDigest) || bound.Replacements[0].OldID != owned.Resources[0].ID {
 					t.Fatal("exact named preview failed to bind evidence", err)

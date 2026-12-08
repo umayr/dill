@@ -46,6 +46,10 @@ func main() {
 		logger.Init(0)
 		os.Exit(exitCodeFor(runManagedOperation(context.Background(), os.Args[2:])))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "_prepared-capture" {
+		logger.Init(0)
+		os.Exit(exitCodeFor(runPreparedCaptureChild(context.Background(), os.Args[2:], os.Stdin, os.Stdout)))
+	}
 	// Strict named argv must see raw tokens before global verbosity stripping.
 	// In particular, a value that resembles -v or a binding flag is still a value.
 	args := os.Args[1:]
