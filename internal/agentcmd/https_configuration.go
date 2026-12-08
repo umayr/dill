@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 )
 
-func checkDeployGrantBackends(grants httpsDeployGrants, staging, preview, apply bool) error {
+func checkDeployGrantBackends(grants httpsDeployGrants, staging, preview, apply, prepared bool) error {
 	for name, enabled := range grants {
 		if !enabled {
 			continue
@@ -18,7 +18,7 @@ func checkDeployGrantBackends(grants httpsDeployGrants, staging, preview, apply 
 			}
 			found = true
 			ready := route.backend == httpsStaging && staging || route.backend == httpsPreview && preview || route.backend == httpsApply && apply
-			if !ready {
+			if !ready || preparedPath(route.path) && !prepared {
 				return errors.New("HTTPS deploy grant requires its configured backend")
 			}
 		}

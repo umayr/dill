@@ -512,6 +512,29 @@ func (h *deploymentHistory) status(id string) (deploymentStatus, bool) {
 }
 
 func (h *deploymentHistory) statusLocked(id string) (deploymentStatus, bool) {
+	status, found, _ := h.lookupLocked(id)
+	return status, found
+}
+
+func (h *deploymentHistory) available() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.poisoned
+}
+
+// lookupStatus is for the exact-request HTTPS observation. The in-memory
+// index may be behind a published row if journal sync failed.
+func (h *deploymentHistory) lookupStatus(id string) (status deploymentStatus, found, prepared, available bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.poisoned {
+		return deploymentStatus{}, false, false, false
+	}
+	status, found, prepared = h.lookupLocked(id)
+	return status, found, prepared, true
+}
+
+func (h *deploymentHistory) lookupLocked(id string) (deploymentStatus, bool, bool) {
 	for _, row := range h.rows {
 		if row.RequestID == id {
 			if row.State == "pending" {
@@ -520,8 +543,8 @@ func (h *deploymentHistory) statusLocked(id string) (deploymentStatus, bool) {
 					row.State = "running"
 				}
 			}
-			return row.deploymentStatus, true
+			return row.deploymentStatus, true, row.CandidateDigest != ""
 		}
 	}
-	return deploymentStatus{}, false
+	return deploymentStatus{}, false, false
 }

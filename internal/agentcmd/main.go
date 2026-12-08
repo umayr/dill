@@ -264,7 +264,7 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 			return errors.New("broker runtime store release failed")
 		}
 	}
-	if err := checkDeployGrantBackends(deployGrants, *stagingRoot != "", *previewState != "" && *previewPkl != "", *applyState != "" && *previewState != "" && *previewPkl != ""); err != nil {
+	if err := checkDeployGrantBackends(deployGrants, *stagingRoot != "", *previewState != "" && *previewPkl != "", *applyState != "" && *previewState != "" && *previewPkl != "", false); err != nil {
 		return err
 	}
 	if *httpsDir != "" {
