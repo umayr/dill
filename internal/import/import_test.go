@@ -47,6 +47,11 @@ func TestConvertAndEvaluate(t *testing.T) {
 	input := `services:
   web:
     image: nginx:alpine
+    entrypoint: [sh]
+    command: ["-c", "echo hello"]
+    user: "1000:1000"
+    labels: {purpose: fixture}
+    restart: on-failure
     depends_on:
       seed: {condition: service_completed_successfully, restart: false}
       worker: {condition: service_healthy, required: true}
@@ -68,6 +73,9 @@ func TestConvertAndEvaluate(t *testing.T) {
   seed:
     image: busybox
     restart: "no"
+    volumes: ["db:/mnt/db:ro"]
+volumes:
+  db: {external: true, name: existing-db}
 `
 	out, err := Convert(strings.NewReader(input), schema)
 	if err != nil {
@@ -87,9 +95,13 @@ func TestConvertAndEvaluate(t *testing.T) {
 	}
 	var result struct {
 		Config struct {
+			Volumes  map[string]struct{ Ownership, Name string }
 			Services map[string]struct {
-				DependsOn   []struct{ Service, Condition string } `json:"dependsOn"`
-				Healthcheck *struct {
+				Entrypoint, Command []string
+				User, Restart       string
+				Labels              map[string]string
+				DependsOn           []struct{ Service, Condition string } `json:"dependsOn"`
+				Healthcheck         *struct {
 					Test    []string
 					Retries int
 				} `json:"healthcheck"`
@@ -109,6 +121,13 @@ func TestConvertAndEvaluate(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := result.Config.Services["web"]
+	seed := result.Config.Services["seed"]
+	if d := result.Config.Volumes["db"]; d.Name != "existing-db" || d.Ownership != "external" || len(seed.Volumes) != 1 || seed.Volumes[0].Type != "volume" || seed.Volumes[0].Source != "db" || !seed.Volumes[0].ReadOnly {
+		t.Fatalf("incorrect external volume: %+v %+v", d, seed.Volumes)
+	}
+	if len(s.Command) != 2 || s.Command[1] != "echo hello" || len(s.Entrypoint) != 1 || s.Entrypoint[0] != "sh" || s.Restart != "on-failure" || s.Labels["purpose"] != "fixture" || s.User != "1000:1000" {
+		t.Fatalf("incorrect service fields: %+v", s)
+	}
 	worker := result.Config.Services["worker"]
 	if len(s.DependsOn) != 2 || s.DependsOn[0].Service != "seed" || s.DependsOn[0].Condition != "completed" || s.DependsOn[1].Service != "worker" || s.DependsOn[1].Condition != "healthy" || len(worker.DependsOn) != 1 || worker.DependsOn[0].Condition != "started" || worker.Healthcheck == nil || strings.Join(worker.Healthcheck.Test, " ") != "CMD echo ok" || worker.Healthcheck.Retries != 2 {
 		t.Fatalf("incorrect translated dependencies or healthcheck: web=%+v worker=%+v", s, worker)
@@ -120,6 +139,7 @@ func TestConvertAndEvaluate(t *testing.T) {
 
 func TestRejectUnsupportedAndAmbiguous(t *testing.T) {
 	for name, input := range map[string]string{
+		"retry count":              "services: {a: {image: nginx, restart: 'on-failure:3'}}",
 		"unknown root":             "services: {}\nnetworks: {}\n",
 		"build":                    "services:\n  a:\n    image: nginx\n    build: .\n",
 		"duplicate":                "services:\n  a:\n    image: a\n    image: b\n",
