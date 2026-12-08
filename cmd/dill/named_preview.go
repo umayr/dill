@@ -17,6 +17,7 @@ import (
 	"github.com/umayr/dill/internal/orchestrator"
 	"github.com/umayr/dill/internal/plan"
 	"github.com/umayr/dill/internal/preflight"
+	"github.com/umayr/dill/internal/prepared"
 )
 
 var finishNamedSession = func(s *coordination.Session, outcome, effects string) error {
@@ -128,6 +129,25 @@ func runNamedPreview(ctx context.Context, args []string, out io.Writer) error {
 	return runNamedPreviewScoped(ctx, args, out, nil, nil, nil)
 }
 func runNamedPreviewScoped(ctx context.Context, args []string, out io.Writer, broker *brokersecret.Materialized, cfgInput *config.DillConfig, planOut **plan.Plan, profiles ...*coordination.BrokerProfile) error {
+	return runNamedPreviewInvocation(ctx, args, out, broker, cfgInput, planOut, nil, profiles...)
+}
+
+type namedPreparedCapture struct {
+	owned operation.ManagedExpectation
+	bound prepared.BoundUpdate
+}
+
+// captureNamedPreparedUpdate is internal: ownership must come from the agent's
+// journal. No route or command exposes this evidence or persists a candidate.
+func captureNamedPreparedUpdate(ctx context.Context, args []string, owned operation.ManagedExpectation) (prepared.BoundUpdate, error) {
+	capture := namedPreparedCapture{owned: owned}
+	if err := runNamedPreviewInvocation(ctx, args, io.Discard, nil, nil, nil, &capture); err != nil {
+		return prepared.BoundUpdate{}, err
+	}
+	return capture.bound, nil
+}
+
+func runNamedPreviewInvocation(ctx context.Context, args []string, out io.Writer, broker *brokersecret.Materialized, cfgInput *config.DillConfig, planOut **plan.Plan, capture *namedPreparedCapture, profiles ...*coordination.BrokerProfile) error {
 	restore := silenceSecretLogs()
 	defer restore()
 	var random [16]byte
@@ -161,7 +181,7 @@ func runNamedPreviewScoped(ctx context.Context, args []string, out io.Writer, br
 	if reason != "" {
 		return fail(2, "invalid_input", reason)
 	}
-	if !qualifiedNativeHost() {
+	if !qualifiedNativeHost() || (capture != nil && (broker != nil || inv.Operation != "up" || inv.Source != "brine" || !inv.NoPrune || !inv.ForceRecreate || inv.Pull != "never" || capture.owned.Mode != "update" || !capture.owned.Valid())) {
 		return fail(2, "invalid_input", "UNSUPPORTED_PREFLIGHT")
 	}
 	opts := commandOptions{ConfigFile: inv.ConfigFile, ConfigFileSet: true, StackName: inv.Stack, StackNameSet: true, Engine: inv.Engine, EngineSocket: inv.Socket, EngineSocketSet: true, Timeout: inv.Timeout, Quiet: true, ForceRecreate: inv.ForceRecreate, NoPrune: inv.NoPrune, operation: state}
@@ -198,6 +218,13 @@ func runNamedPreviewScoped(ctx context.Context, args []string, out io.Writer, br
 	if namedDeclaredLimitExceeded(cfg, inv.Stack) {
 		r.ResourcesTruncated = true
 		return fail(1, "failed", "PREFLIGHT_LIMIT_EXCEEDED")
+	}
+	var preparedInput prepared.UpdateInput
+	if capture != nil {
+		preparedInput, err = prepared.ProjectUpdateInput(cfg, inv.Stack)
+		if err != nil {
+			return fail(2, "invalid_input", "CONFIG_INVALID")
+		}
 	}
 	// Use an effective copy for the same supported never-pull profile as prepare,
 	// without replacing any desired image reference or service hash provenance.
@@ -294,5 +321,20 @@ func runNamedPreviewScoped(ctx context.Context, args []string, out io.Writer, br
 	r.Coverage = selection.Coverage
 	r.Outcome = "succeeded"
 	r.CoordinationEffects = "written"
-	return finalizeNamedPreview(out, r, state, 0)
+	var bound prepared.BoundUpdate
+	if capture != nil {
+		// Read native evidence before finalization releases the transport and
+		// stack/resource locks; never qualify a separate engine connection.
+		bound, err = prepared.BindNativeDockerUpdate(ctx, c.target, preparedInput, r, capture.owned)
+		if err != nil {
+			return fail(1, "failed", "PREFLIGHT_UNAVAILABLE")
+		}
+	}
+	if err := finalizeNamedPreview(out, r, state, 0); err != nil {
+		return err
+	}
+	if capture != nil {
+		capture.bound = bound
+	}
+	return nil
 }

@@ -50,6 +50,8 @@ type coordinatedDockerFixture struct {
 	volumeReads, replaceVolumeAt, imageReads             int
 	imageReadsByID                                       map[string]int
 	writeStarted                                         chan struct{}
+	preparedRepo                                         string
+	preparedNetworkRead                                  func()
 }
 
 func newCoordinatedDocker(t *testing.T, exists bool) *coordinatedDockerFixture {
@@ -88,7 +90,7 @@ func (f *coordinatedDockerFixture) serve(w http.ResponseWriter, r *http.Request)
 	path := apiPrefix.ReplaceAllString(r.URL.Path, "")
 	w.Header().Set("Content-Type", "application/json")
 	if path == "/info" {
-		fmt.Fprintf(w, `{"ID":%q}`, syntheticDaemon)
+		fmt.Fprintf(w, `{"ID":%q,"OSType":"linux"}`, syntheticDaemon)
 		return
 	}
 	if path == "/_ping" {
@@ -188,7 +190,7 @@ func (f *coordinatedDockerFixture) serve(w http.ResponseWriter, r *http.Request)
 				id = "sha256:" + strings.Repeat("c", 64)
 			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": imageConfig})
+		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Config": imageConfig, "RepoDigests": []string{f.preparedRepo}})
 	case strings.HasPrefix(path, "/containers/") && strings.HasSuffix(path, "/json"):
 		if !f.exists {
 			w.WriteHeader(404)
@@ -226,14 +228,17 @@ func (f *coordinatedDockerFixture) serve(w http.ResponseWriter, r *http.Request)
 		if containerID == "" {
 			containerID = strings.Repeat("a", 64)
 		}
-		json.NewEncoder(w).Encode(map[string]any{"Id": containerID, "Name": "/app_web", "Image": imageID, "Config": map[string]any{"Image": f.image, "Labels": f.labels}, "HostConfig": hostConfig, "NetworkSettings": settings, "State": map[string]any{"Running": f.running}, "Mounts": mounts})
+		json.NewEncoder(w).Encode(map[string]any{"Id": containerID, "Name": "/app_web", "Image": imageID, "Config": map[string]any{"Image": f.image, "Labels": f.labels, "Volumes": nil}, "HostConfig": hostConfig, "NetworkSettings": settings, "State": map[string]any{"Running": f.running}, "Mounts": mounts})
 	case path == "/networks":
 		list := []map[string]string{}
 		if f.networkExists {
 			list = append(list, map[string]string{"Name": "app", "Id": strings.Repeat("e", 64)})
 		}
 		json.NewEncoder(w).Encode(list)
-	case path == "/networks/app":
+	case path == "/networks/app", path == "/networks/"+strings.Repeat("e", 64) && f.preparedNetworkRead != nil:
+		if path != "/networks/app" {
+			f.preparedNetworkRead()
+		}
 		if !f.networkExists {
 			w.WriteHeader(404)
 			io.WriteString(w, `{"message":"not found"}`)
@@ -243,7 +248,7 @@ func (f *coordinatedDockerFixture) serve(w http.ResponseWriter, r *http.Request)
 		if f.foreignNetwork {
 			owner = "foreign-stack"
 		}
-		json.NewEncoder(w).Encode(map[string]any{"Name": "app", "Id": strings.Repeat("e", 64), "Driver": "bridge", "IPAM": map[string]any{"Driver": "default"}, "Options": map[string]string{}, "Labels": map[string]string{"dill.managed": "true", "dill.stack": owner}})
+		json.NewEncoder(w).Encode(map[string]any{"Name": "app", "Id": strings.Repeat("e", 64), "Driver": "bridge", "Scope": "local", "IPAM": map[string]any{"Driver": "default"}, "Options": map[string]string{}, "Labels": map[string]string{"dill.managed": "true", "dill.stack": owner}})
 	case path == "/networks/create":
 		f.networkExists = true
 		w.WriteHeader(201)

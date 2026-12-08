@@ -25,7 +25,7 @@ const maxInspectBytes = 2 << 20
 func BindNativeDockerUpdate(ctx context.Context, target *coordination.Target, input UpdateInput, preview preflight.Result, owned operation.ManagedExpectation) (BoundUpdate, error) {
 	count := len(input.Services)
 	if endpoint := target.NativeLinuxSocketDigest(); endpoint == "" || preview.Target == nil || preview.Target.Engine != "docker" ||
-		preview.Target.EndpointDigest != endpoint || preview.Target.QualifiedIdentityDigest != "sha256:"+target.Identity() ||
+		(preview.Target.EndpointDigest != endpoint && preview.Target.EndpointDigest != target.EndpointDigest()) || preview.Target.QualifiedIdentityDigest != "sha256:"+target.Identity() ||
 		!preflight.ValidName(input.Stack) || count == 0 || count > maxServices || len(preview.Resources) != count+1 ||
 		preview.Validate(0) != nil || owned.Mode != "update" || len(owned.Resources) != count+1 || !owned.Matches(preview.Resources) {
 		return BoundUpdate{}, ErrEvidence
