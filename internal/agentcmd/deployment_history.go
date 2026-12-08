@@ -488,6 +488,23 @@ func (h *deploymentHistory) finish(result deploymentStatus, owned []operation.Ma
 	return errOperationConflict
 }
 
+// releasePrepared ends the in-process running observation. Any unresolved
+// pending row remains in the durable journal and reads as unknown, including
+// after restart. Do not turn an unconfirmed outcome into a definitive failure.
+func (h *deploymentHistory) releasePrepared(request, candidate string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.active[request] {
+		return
+	}
+	for _, row := range h.rows {
+		if row.RequestID == request && row.CandidateDigest == candidate && row.State == "pending" {
+			delete(h.active, request)
+			return
+		}
+	}
+}
+
 func (h *deploymentHistory) status(id string) (deploymentStatus, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
