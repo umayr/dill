@@ -27,8 +27,9 @@ const (
 )
 
 var (
-	errOperationConflict = errors.New("deployment operation conflicts with recorded intent")
-	errHistoryCapacity   = errors.New("deployment journal capacity reached; preserve the journal and inspect agent state")
+	errOperationConflict          = errors.New("deployment operation conflicts with recorded intent")
+	errHistoryCapacity            = errors.New("deployment journal capacity reached; preserve the journal and inspect agent state")
+	errPreparedAdmissionUncertain = errors.New("prepared admission unverified; preserve the journal and reconcile the original request")
 )
 
 type deploymentStatus struct {
@@ -362,8 +363,17 @@ func (h *deploymentHistory) reservePrepared(row deploymentRecord, expectedPrevio
 	if !validApplyID(expectedJournal) || expectedJournal != h.journal || !validApplyID(expectedPrevious) || !preflight.ValidDigest(row.CandidateDigest) || row.CandidatePrior != "" {
 		return errOperationConflict
 	}
+	if h.poisoned {
+		return errPreparedAdmissionUncertain
+	}
 	row.CandidatePrior = expectedPrevious
-	return h.reserveLocked(row, expectedPrevious)
+	err := h.reserveLocked(row, expectedPrevious)
+	// A failed save may already have published the pending row. Execution
+	// requires a confirmed save; this error is not proof of non-admission.
+	if h.poisoned {
+		return errPreparedAdmissionUncertain
+	}
+	return err
 }
 
 func (h *deploymentHistory) reserveLocked(row deploymentRecord, expectedPrevious string) error {

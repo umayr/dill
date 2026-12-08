@@ -12,6 +12,24 @@ import (
 	"github.com/umayr/dill/internal/operation"
 )
 
+func preparedHistoryRow(n int, mode string) deploymentRecord {
+	return deploymentRecord{deploymentStatus: deploymentStatus{RequestID: fmt.Sprintf("%032x", n), Stack: "demo", State: "pending", Effects: "unknown"}, Mode: mode, StageID: strings.Repeat("a", 32), Manifest: strings.Repeat("b", 64)}
+}
+
+func seedPreparedPredecessor(t *testing.T, h *deploymentHistory) deploymentRecord {
+	t.Helper()
+	prior := preparedHistoryRow(1, "create")
+	if err := h.reserve(prior, ""); err != nil {
+		t.Fatal(err)
+	}
+	settled := prior.deploymentStatus
+	settled.State, settled.Effects, settled.OperationID = "succeeded", "complete", "op_"+settled.RequestID
+	if err := h.finish(settled, []operation.ManagedResource{{Kind: "container", Name: "demo_web", ID: strings.Repeat("c", 64)}, {Kind: "network", Name: "demo", ID: strings.Repeat("d", 64)}}); err != nil {
+		t.Fatal(err)
+	}
+	return prior
+}
+
 func TestPreparedAdmissionSurvivesCompactionAndRestart(t *testing.T) {
 	path, target := historyDirectory(t), operation.Digest("prepared admission target")
 	h, err := openDeploymentHistory(path, target)
@@ -19,18 +37,8 @@ func TestPreparedAdmissionSurvivesCompactionAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { h.dir.Close() })
-	row := func(n int, mode string) deploymentRecord {
-		return deploymentRecord{deploymentStatus: deploymentStatus{RequestID: fmt.Sprintf("%032x", n), Stack: "demo", State: "pending", Effects: "unknown"}, Mode: mode, StageID: strings.Repeat("a", 32), Manifest: strings.Repeat("b", 64)}
-	}
-	prior := row(1, "create")
-	if err = h.reserve(prior, ""); err != nil {
-		t.Fatal(err)
-	}
-	settled := prior.deploymentStatus
-	settled.State, settled.Effects, settled.OperationID = "succeeded", "complete", "op_"+settled.RequestID
-	if err = h.finish(settled, []operation.ManagedResource{{Kind: "container", Name: "demo_web", ID: strings.Repeat("c", 64)}, {Kind: "network", Name: "demo", ID: strings.Repeat("d", 64)}}); err != nil {
-		t.Fatal(err)
-	}
+	prior := seedPreparedPredecessor(t, h)
+	row := preparedHistoryRow
 	readFile := func() deploymentHistoryFile {
 		t.Helper()
 		raw, e := os.ReadFile(filepath.Join(path, "operations.json"))
@@ -150,5 +158,60 @@ func TestPreparedAdmissionSurvivesCompactionAndRestart(t *testing.T) {
 				t.Fatal("opened contradictory candidate history")
 			}
 		})
+	}
+}
+
+func TestPreparedAdmissionUncertainAfterRename(t *testing.T) {
+	path, target := historyDirectory(t), operation.Digest("ambiguous admission target")
+	h, err := openDeploymentHistory(path, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lockedDir := h.dir
+	defer lockedDir.Close()
+	prior := seedPreparedPredecessor(t, h)
+	journal := h.journal
+	candidate := preparedHistoryRow(2, "update")
+	candidate.CandidateDigest = operation.Digest("candidate with ambiguous publication")
+	other := preparedHistoryRow(3, "update")
+	other.CandidateDigest = candidate.CandidateDigest
+
+	// Keep the real directory lock, but give save an invalid sync descriptor.
+	// The temp file and rename still use the actual disposable journal path.
+	badFD, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := badFD.Close(); err != nil {
+		t.Fatal(err)
+	}
+	h.dir = badFD
+	if err := h.reservePrepared(candidate, prior.RequestID, journal); !errors.Is(err, errPreparedAdmissionUncertain) {
+		t.Fatalf("reported a definitive admission result: %v", err)
+	}
+	if len(h.active) != 0 || !h.poisoned || len(h.rows) != 1 {
+		t.Fatal("uncertain save authorized execution or changed in-memory history")
+	}
+	if err := h.reservePrepared(other, prior.RequestID, journal); !errors.Is(err, errPreparedAdmissionUncertain) {
+		t.Fatalf("accepted retry before journal reconciliation: %v", err)
+	}
+	if _, err := h.fence(candidate.RequestID, candidate.Stack); !errors.Is(err, errOperationConflict) {
+		t.Fatal("poisoned journal allowed the original request to be fenced", err)
+	}
+	if err := lockedDir.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := openDeploymentHistory(path, target, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.dir.Close()
+	status, found := reopened.status(candidate.RequestID)
+	if reopened.journal != journal || !found || status.State != "unknown" || status.Effects != "unknown" || reopened.rows[1].CandidateDigest != candidate.CandidateDigest {
+		t.Fatal("did not reconcile the original persisted request", status)
+	}
+	if err := reopened.reservePrepared(other, prior.RequestID, journal); !errors.Is(err, errOperationConflict) {
+		t.Fatal("reopened journal allowed another request to use the candidate", err)
 	}
 }
