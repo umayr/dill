@@ -10,8 +10,8 @@ import (
 	importer "github.com/umayr/dill/internal/import"
 )
 
-// Pin the v0.13.1 source module, which supports explicit dependency conditions.
-const defaultSchema = "https://raw.githubusercontent.com/umayr/dill/346a499fee3ab83bde93d4847b1994ea03b7be9c/dill.pkl"
+// Pin the immutable source defining the importer's emitted fields, including networkOwner.
+const defaultSchema = "https://raw.githubusercontent.com/umayr/dill/3bb3eae73212097d690f668dc190e4365bd2920a/dill.pkl"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 
