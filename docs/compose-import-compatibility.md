@@ -18,8 +18,7 @@ Optional edges, restart propagation, missing services, cycles and duplicate edge
 are errors, not approximations. The importer accepts an explicit healthcheck
 `test` (shell string, `CMD` arguments, or one `CMD-SHELL` command), optional
 positive `interval`, `timeout`, `start_period` and positive decimal `retries`.
-It cannot verify image-only probes. Service-level restart may be omitted or
-explicitly `"no"`. These are ordinary service edges, not lifecycle jobs or a new
+It cannot verify image-only probes. Completion prerequisites must still use restart policy `"no"`. These are ordinary service edges, not lifecycle jobs or a new
 checked remote execution contract.
 
 With a valid project, ordinary `down`, `teardown`, `rm` and `stop` use
@@ -31,16 +30,13 @@ Immutable-ID ownership checks, confirmation and data retention still apply.
 
 ## Named volumes
 
-Compose top-level volume definitions carry project-scoped names, external
-existence requirements and potentially driver options, labels, and explicit
-names. Mount options include copy-up behavior. Dill has its own stack naming,
-ownership and retention rules (`dill.pkl`, `internal/orchestrator/docker.go`,
-`internal/orchestrator/podman.go`); names and teardown behavior are not proven
-identical. Supporting a subset requires a documented mapping of project/stack
-identity, external missing-volume errors, creation, copy-up, ownership,
-retention/removal and engine parity, with tests against both engines. Until
-then, migrate volumes manually under an explicit operator plan; never infer
-that an existing Compose volume will be reused or deleted equivalently.
+Only explicitly named, external volumes are imported: `volumes: {db: {external: true, name: existing-db}}`.
+Mount `db:/data[:ro|rw]` or use `type: volume` with source, target and optional boolean `read_only`.
+Check the exact engine volume in the plan. Dill does not infer a Compose project name, create a missing external volume, mark it managed, or delete it on down. Creation options, unnamed volumes, custom copy-up behavior and other mount flags are rejected.
+
+## Service fields
+
+Use non-empty argument lists for `command` and `entrypoint`; an entrypoint override requires an explicit command so image defaults cannot change its meaning. Shell-form strings and explicit empty overrides are not translated. String-to-string label mappings, string `user`, and `restart` values `no`, `always`, `on-failure`, and `unless-stopped` are supported. Retry counts are not. Quote numeric user IDs and label values.
 
 Builds, interpolation, aliases, unknown fields and other unsupported syntax
 remain errors. Diagnostics intentionally omit input values; generated output
