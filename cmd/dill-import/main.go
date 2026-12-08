@@ -11,7 +11,7 @@ import (
 )
 
 // Pin the v0.13.1 source module, which supports explicit dependency conditions.
-const defaultSchema = "https://raw.githubusercontent.com/umayr/dill/ee3810814ae90481e4faa47ffcc195b7a9f810bd/dill.pkl"
+const defaultSchema = "https://raw.githubusercontent.com/umayr/dill/346a499fee3ab83bde93d4847b1994ea03b7be9c/dill.pkl"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 

@@ -22,7 +22,7 @@ func waitSuccessfulExit(ctx context.Context, e orchestrator.Engine, id string, n
 		return fmt.Errorf("unknown exit status for %s", n.name)
 	}
 	if r.ExitCode != 0 {
-		return fmt.Errorf("dependency %s exited with status %d", n.name, r.ExitCode)
+		return fmt.Errorf("%w: dependency %s exited with status %d", orchestrator.ErrConditionFailed, n.name, r.ExitCode)
 	}
 	close(n.completed)
 	return nil

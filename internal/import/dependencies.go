@@ -10,6 +10,7 @@ import (
 type dependencyEdge struct {
 	service   string
 	condition config.DependencyCondition
+	policy    config.DependencyPolicy
 }
 
 func parseDependencies(n *yaml.Node) ([]dependencyEdge, error) {
@@ -24,7 +25,7 @@ func parseDependencies(n *yaml.Node) ([]dependencyEdge, error) {
 			return problem(node, "invalid or duplicate dependency name")
 		}
 		seen[name] = true
-		edges = append(edges, dependencyEdge{name, condition})
+		edges = append(edges, dependencyEdge{service: name, condition: condition})
 		return nil
 	}
 	switch n.Kind {
@@ -40,11 +41,18 @@ func parseDependencies(n *yaml.Node) ([]dependencyEdge, error) {
 			if err != nil {
 				return nil, err
 			}
-			if v := opts["required"]; v != nil && (v.Tag != "!!bool" || v.Value != "true") {
-				return nil, problem(v, "only required dependencies are supported")
-			}
-			if v := opts["restart"]; v != nil && (v.Tag != "!!bool" || v.Value != "false") {
-				return nil, problem(v, "dependency restart propagation is unsupported")
+			var policy config.DependencyPolicy
+			for _, key := range []string{"required", "restart"} {
+				if v := opts[key]; v != nil {
+					if v.Tag != "!!bool" || (v.Value != "true" && v.Value != "false") {
+						return nil, problem(v, "dependency option requires a boolean")
+					}
+					if key == "required" {
+						policy.Optional = v.Value == "false"
+					} else if v.Value == "true" {
+						return nil, problem(v, "dependency restart on explicit Compose lifecycle operations is unsupported")
+					}
+				}
 			}
 			v := opts["condition"]
 			value, err := literal(v, "dependency condition")
@@ -65,6 +73,7 @@ func parseDependencies(n *yaml.Node) ([]dependencyEdge, error) {
 			if err := add(n.Content[i], condition); err != nil {
 				return nil, err
 			}
+			edges[len(edges)-1].policy = policy
 		}
 	default:
 		return nil, problem(n, "depends_on must be a list or mapping")
