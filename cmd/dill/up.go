@@ -268,6 +268,12 @@ func runUpConfig(ctx context.Context, opts commandOptions, cfg *config.DillConfi
 		return nil
 	}
 
+	if capture == nil {
+		if err := plan.CheckPreparedImages(ctx, p, selected, engine); err != nil {
+			return err
+		}
+	}
+
 	// Remove orphaned containers first. Do not proceed with deployment if any
 	// orphan operation fails, but attempt other independent orphans.
 	var orphanErrors []error

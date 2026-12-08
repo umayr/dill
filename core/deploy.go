@@ -259,6 +259,9 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	if o.DryRun {
 		return nil
 	}
+	if err := plan.CheckPreparedImages(ctx, filtered, selected, engine); err != nil {
+		return err
+	}
 	var errs []error
 	for _, r := range intent.Resources {
 		if o.Progress != nil {
