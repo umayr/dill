@@ -40,7 +40,7 @@ func (e usageError) Error() string { return e.msg }
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "agent" {
-		os.Exit(agentcmd.Main(os.Args[2:], os.Stdout, os.Stderr, true))
+		os.Exit(agentcmd.Main(os.Args[2:], os.Stdout, os.Stderr, true, executeSavedUpdate))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "_managed-operation" {
 		logger.Init(0)

@@ -168,7 +168,14 @@ func (d dockerIdentity) InventoryInspect(ctx context.Context, id string) (hostag
 	}
 	return hostagent.InventoryContainer{ID: v.ID, Name: strings.TrimPrefix(v.Name, "/"), State: v.State.Status, Image: v.Config.Image, Labels: v.Config.Labels}, nil
 }
-func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error {
+func serveAgent(args []string, out, diagnostics io.Writer, combined bool, executors ...PreparedExecutor) error {
+	if len(executors) > 1 {
+		return errors.New("at most one combined prepared executor is supported")
+	}
+	var preparedExecutor PreparedExecutor
+	if len(executors) == 1 {
+		preparedExecutor = executors[0]
+	}
 	fs := flag.NewFlagSet("dill agent", flag.ContinueOnError)
 	fs.SetOutput(diagnostics)
 	listen := fs.String("socket", "", "private agent Unix socket")
@@ -186,6 +193,7 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 	previewState := fs.String("https-preview-state", "", "opt-in trusted-project deployment preview with this shared native Docker coordination state")
 	previewPkl := fs.String("https-preview-pkl", "", "absolute operator-managed Pkl executable for deployment preview")
 	applyState := fs.String("https-apply-state", "", "opt-in checked stack creation; separate private operation history directory")
+	preparedStore := fs.String("https-prepared-store", "", "opt-in existing private prepared candidate store; requires explicit candidate grants")
 	brokerProfile := fs.String("https-broker-profile", "", "private broker operator profile bound to the existing Docker monitor enrollment")
 	brokerStore := fs.String("https-broker-store", "", "opt-in existing qualified Linux broker generation store; requires checked apply and explicit broker deploy grants")
 	engine := fs.String("engine-socket", "", "absolute Docker Unix socket path")
@@ -264,7 +272,12 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 			return errors.New("broker runtime store release failed")
 		}
 	}
-	if err := checkDeployGrantBackends(deployGrants, *stagingRoot != "", *previewState != "" && *previewPkl != "", *applyState != "" && *previewState != "" && *previewPkl != "", false); err != nil {
+	preparedReady, err := checkPreparedStartup(*preparedStore, deployGrants, combined && runtime.GOOS == "linux" && preparedExecutor != nil,
+		*httpsListen != "" && *applyState != "" && previewExecutable != "", append(historyPeers, *applyState, *brokerStore)...)
+	if err != nil {
+		return err
+	}
+	if err := checkDeployGrantBackends(deployGrants, *stagingRoot != "", *previewState != "" && *previewPkl != "", *applyState != "" && *previewState != "" && *previewPkl != "", preparedReady); err != nil {
 		return err
 	}
 	if *httpsDir != "" {
@@ -356,7 +369,7 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 				backend := previewEndpoint{stager, cliPreview(previewExecutable, *previewPkl, socket, *daemon, *previewState)}
 				preview = backend
 				if *applyState != "" {
-					history, err := openDeploymentHistory(*applyState, operation.Digest("dill-agent-deployment/1\x00"+socket+"\x00"+*daemon+"\x00"+*engineID), *brokerStore != "")
+					history, err := openDeploymentHistory(*applyState, operation.Digest("dill-agent-deployment/1\x00"+socket+"\x00"+*daemon+"\x00"+*engineID), *brokerStore != "" || preparedReady)
 					if err != nil {
 						return err
 					}
@@ -383,6 +396,16 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 							endpoint.broker.engine = "docker"
 						}
 					}
+					if preparedReady {
+						// On Linux, exec the already-running binary via its retained
+						// proc link, even if the installed pathname was replaced.
+						prepared, err := openPreparedAgent(*preparedStore, "/proc/self/exe", *previewPkl, socket, *daemon, *previewState, *engineID, *generation, deployGrants, preparedExecutor)
+						if err != nil {
+							return err
+						}
+						defer prepared.store.Close()
+						endpoint.prepared = prepared
+					}
 					apply = endpoint
 				}
 			}
@@ -405,7 +428,7 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 }
 
 // Main runs the agent CLI without changing process-wide flags or exiting.
-func Main(args []string, out, diagnostics io.Writer, combined bool) int {
+func Main(args []string, out, diagnostics io.Writer, combined bool, executors ...PreparedExecutor) int {
 	var err error
 	switch {
 	case len(args) > 0 && args[0] == "init-https":
@@ -415,7 +438,7 @@ func Main(args []string, out, diagnostics io.Writer, combined bool) int {
 	case len(args) > 0 && args[0] == "journal-recovery":
 		err = runJournalRecovery(args[1:], out, diagnostics)
 	default:
-		err = serveAgent(args, out, diagnostics, combined)
+		err = serveAgent(args, out, diagnostics, combined, executors...)
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
