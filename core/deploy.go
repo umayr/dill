@@ -129,6 +129,9 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	}
 	if o.NoDeps && len(o.Services) > 0 {
 		for n, s := range selected {
+			if len(s.Policies) > 0 {
+				return fmt.Errorf("service %q: --no-deps cannot override dependency policies", n)
+			}
 			cp := *s
 			cp.DependsOn = nil
 			selected[n] = &cp
