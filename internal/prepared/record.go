@@ -74,7 +74,10 @@ func (r Record) valid() bool {
 		r.IssuedAt.IsZero() || r.ExpiresAt.IsZero() || !r.ExpiresAt.After(r.IssuedAt) || r.ExpiresAt.Sub(r.IssuedAt) > MaxLifetime {
 		return false
 	}
-	u := r.Update
+	return r.Update.valid()
+}
+
+func (u BoundUpdate) valid() bool {
 	if !u.Target.Valid() || !preflight.ValidName(u.Stack) || len(u.Stack) > 128 || !preflight.ValidDigest(u.InputDigest) ||
 		!preflight.ValidDigest(u.SelectionDigest) || !preflight.ValidID(u.NetworkID) || len(u.Replacements) == 0 || len(u.Replacements) > maxServices {
 		return false
@@ -84,7 +87,7 @@ func (r Record) valid() bool {
 	last := ""
 	for _, a := range u.Replacements {
 		if a.Service <= last || !preflight.ValidName(a.Service) || !preflight.ValidName(a.ContainerName) || a.ContainerName != (&config.Service{}).EffectiveContainerName(u.Stack, a.Service) ||
-			!preflight.ValidID(a.OldID) || oldIDs[a.OldID] || !canonicalDigestImage(a.Image) || !preflight.ValidDigest(a.ImageID) {
+			!preflight.ValidID(a.OldID) || a.OldID == u.NetworkID || oldIDs[a.OldID] || !canonicalDigestImage(a.Image) || !preflight.ValidDigest(a.ImageID) {
 			return false
 		}
 		if previous := images[a.Image]; previous != "" && previous != a.ImageID {

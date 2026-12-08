@@ -111,7 +111,7 @@ func TestNativeDockerLockedPreparedCaptureIntegration(t *testing.T) {
 			label := []string{"--label", "dill.managed=true", "--label", "dill.stack=" + stack}
 			networkID := must(t, append(append([]string{"network", "create"}, label...), stack)...)
 			cleanup("network", networkID)
-			args := append([]string{"container", "create", "--pull=never", "--name", name, "--network", networkID, "--label", "dill.service=web"}, label...)
+			args := append([]string{"container", "create", "--pull=never", "--name", name, "--network", stack, "--label", "dill.service=web"}, label...)
 			if variant == "mounted" {
 				args = append(args, "--tmpfs", "/scratch")
 			}

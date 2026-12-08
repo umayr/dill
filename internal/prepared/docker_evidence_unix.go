@@ -24,8 +24,7 @@ const maxInspectBytes = 2 << 20
 // This function does not admit, execute, or maintain the lock for the caller.
 func BindNativeDockerUpdate(ctx context.Context, target *coordination.Target, input UpdateInput, preview preflight.Result, owned operation.ManagedExpectation) (BoundUpdate, error) {
 	count := len(input.Services)
-	if endpoint := target.NativeLinuxSocketDigest(); endpoint == "" || preview.Target == nil || preview.Target.Engine != "docker" ||
-		(preview.Target.EndpointDigest != endpoint && preview.Target.EndpointDigest != target.EndpointDigest()) || preview.Target.QualifiedIdentityDigest != "sha256:"+target.Identity() ||
+	if preview.Target == nil || !matchesNativeTarget(target, *preview.Target) ||
 		!preflight.ValidName(input.Stack) || count == 0 || count > maxServices || len(preview.Resources) != count+1 ||
 		preview.Validate(0) != nil || owned.Mode != "update" || len(owned.Resources) != count+1 || !owned.Matches(preview.Resources) {
 		return BoundUpdate{}, ErrEvidence
@@ -73,6 +72,12 @@ func BindNativeDockerUpdate(ctx context.Context, target *coordination.Target, in
 		return BoundUpdate{}, ErrEvidence
 	}
 	return BindUpdate(input, preview, owned, containers, images)
+}
+
+func matchesNativeTarget(target *coordination.Target, expected preflight.Target) bool {
+	endpoint := target.NativeLinuxSocketDigest()
+	return endpoint != "" && expected.Engine == "docker" &&
+		(expected.EndpointDigest == endpoint || expected.EndpointDigest == target.EndpointDigest()) && expected.QualifiedIdentityDigest == "sha256:"+target.Identity()
 }
 
 func nativeNetwork(ctx context.Context, target *coordination.Target, stack, id string) bool {

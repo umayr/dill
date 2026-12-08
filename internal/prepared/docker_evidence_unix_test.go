@@ -18,8 +18,16 @@ import (
 	"github.com/umayr/dill/internal/coordination"
 )
 
-func TestBindNativeDockerUpdateEvidence(t *testing.T) {
-	for _, scenario := range []string{"exact", "wrong OS", "wrong endpoint", "wrong daemon", "network replaced", "wrong owner", "different ID", "different attachment", "host mount", "absent mounts", "image volume", "different repository", "absent image", "response too large", "connection lost"} {
+func TestBindNativeDockerUpdateEvidence(t *testing.T)             { testNativeDockerEvidence(t, false) }
+func TestRevalidateNativeDockerUpdateWithoutPreview(t *testing.T) { testNativeDockerEvidence(t, true) }
+
+func testNativeDockerEvidence(t *testing.T, revalidate bool) {
+	t.Helper()
+	scenarios := []string{"exact", "wrong OS", "wrong endpoint", "wrong daemon", "network replaced", "wrong owner", "different ID", "different attachment", "host mount", "absent mounts", "image volume", "different repository", "absent image", "response too large", "connection lost"}
+	if revalidate {
+		scenarios = append(scenarios, "extra member", "duplicate member", "image ID changed", "stale owned IDs", "aliased saved IDs")
+	}
+	for _, scenario := range scenarios {
 		t.Run(scenario, func(t *testing.T) {
 			f := fixtureEvidence(t)
 			netID := f.preview.Resources[1].Identity
@@ -33,7 +41,7 @@ func TestBindNativeDockerUpdateEvidence(t *testing.T) {
 			}
 			server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				reads.Add(1)
-				if r.Method != http.MethodGet || r.URL.RawQuery != "" || r.Host != "dill-local" {
+				if r.Method != http.MethodGet || (r.URL.Path != "/containers/json" && r.URL.RawQuery != "") || r.Host != "dill-local" {
 					unexpected.Add(1)
 					w.WriteHeader(400)
 					return
@@ -47,6 +55,24 @@ func TestBindNativeDockerUpdateEvidence(t *testing.T) {
 						osType = "windows"
 					}
 					data = map[string]any{"ID": daemon, "OSType": osType}
+				case "/containers/json":
+					if !revalidate || len(r.URL.Query()) != 2 || r.URL.Query().Get("all") != "1" || r.URL.Query().Get("filters") != `{"label":["dill.stack=stack"]}` {
+						unexpected.Add(1)
+						w.WriteHeader(400)
+						return
+					}
+					rows := []map[string]any{
+						{"Id": f.preview.Resources[0].Identity, "Names": []string{"/stack_web"}, "Labels": labels},
+						{"Id": f.preview.Resources[2].Identity, "Names": []string{"/stack_api"}, "Labels": labels},
+					}
+					if scenario == "extra member" {
+						rows = append(rows, map[string]any{"Id": strings.Repeat("0", 64), "Names": []string{"/stack_other"}, "Labels": labels})
+					}
+					if scenario == "duplicate member" {
+						rows[1] = rows[0]
+					}
+					_ = json.NewEncoder(w).Encode(rows)
+					return
 				case "/networks/" + netID:
 					id := netID
 					if scenario == "network replaced" {
@@ -89,6 +115,9 @@ func TestBindNativeDockerUpdateEvidence(t *testing.T) {
 						repository = "other" + repository
 					}
 					data = map[string]any{"Id": f.images[0].ID, "RepoDigests": []string{repository}, "Config": map[string]any{}}
+					if scenario == "image ID changed" {
+						data["Id"] = "sha256:" + strings.Repeat("9", 64)
+					}
 					if scenario == "image volume" {
 						data["Config"] = map[string]any{"Volumes": map[string]any{"/data": struct{}{}}}
 					}
@@ -130,8 +159,27 @@ func TestBindNativeDockerUpdateEvidence(t *testing.T) {
 			if scenario == "wrong daemon" {
 				f.preview.Target.QualifiedIdentityDigest = f.images[0].ID
 			}
-			got, err := BindNativeDockerUpdate(ctx, target, f.input, f.preview, f.owned)
-			if scenario == "exact" {
+			if revalidate {
+				saved := fixtureRecord(t).Update
+				saved.Target = *f.preview.Target
+				if scenario == "stale owned IDs" {
+					f.owned.Resources[0].ID = strings.Repeat("0", 64)
+				}
+				if scenario == "aliased saved IDs" {
+					saved.Replacements[0].OldID = saved.NetworkID
+				}
+				err := RevalidateNativeDockerUpdate(ctx, target, saved, f.owned)
+				if scenario == "exact" {
+					if err != nil || reads.Load() != 6 {
+						t.Fatal("exact saved update not revalidated", err, reads.Load())
+					}
+				} else if !errors.Is(err, ErrEvidence) {
+					t.Fatal("inexact saved update revalidated", err)
+				}
+				if (scenario == "stale owned IDs" || scenario == "aliased saved IDs") && reads.Load() != 1 {
+					t.Fatal("invalid saved scope reached engine inventory")
+				}
+			} else if got, err := BindNativeDockerUpdate(ctx, target, f.input, f.preview, f.owned); scenario == "exact" {
 				if err != nil || len(got.Replacements) != 2 || got.NetworkID != netID || got.Replacements[0].ImageID != f.images[0].ID || reads.Load() != 5 {
 					t.Fatal("did not bind exact native evidence", err, reads.Load())
 				}
