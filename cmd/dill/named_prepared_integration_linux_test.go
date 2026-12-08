@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -146,6 +147,22 @@ func TestNativeDockerLockedPreparedCaptureIntegration(t *testing.T) {
 			} else {
 				if err != nil || !preflight.ValidDigest(result.SelectionDigest) || result.NetworkID != networkID || len(result.Replacements) != 1 || result.Replacements[0].OldID != id || result.Replacements[0].ImageID != imageID {
 					t.Fatal("real named preview did not bind exact native runtime evidence", err, report.String())
+				}
+				// Exercise the no-Pkl guard on a fresh retained session. Removing
+				// the compose file ensures the check cannot re-evaluate it.
+				if err := os.Remove(compose); err != nil {
+					t.Fatal(err)
+				}
+				guard, err := openSavedUpdateGuard(ctx, socket, daemon, state, result, owned)
+				if err != nil {
+					t.Fatal("saved candidate did not pass the native apply guards", err)
+				}
+				c := guard.coordination
+				if err := errors.Join(guard.releaseEngine(), c.closeTransport(), c.session.Finish("succeeded", "none"), c.close()); err != nil {
+					t.Fatal("guard did not finalize read-only observation", err)
+				}
+				if err := os.WriteFile(compose, []byte(source), 0600); err != nil {
+					t.Fatal(err)
 				}
 				owned.Resources[0].ID = strings.Repeat("e", 64)
 				if stale, err := captureNamedPreparedUpdate(ctx, inv, owned); err == nil || len(stale.Replacements) != 0 {
