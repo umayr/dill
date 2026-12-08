@@ -39,6 +39,9 @@ func ValidateRuntime(cfg *DillConfig) error {
 		if svc == nil {
 			return fmt.Errorf("service %q is nil", name)
 		}
+		if len(svc.Policies) != 0 && HasSecretDeclarations(cfg) {
+			return ErrSecretUnavailable
+		}
 		for dep, cond := range svc.Conditions {
 			d := cfg.Services[dep]
 			if d == nil {
