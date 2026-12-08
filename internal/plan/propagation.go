@@ -16,7 +16,9 @@ func PropagateReplacements(p *Plan, services map[string]*config.Service, selecte
 	changes := append([]Change(nil), p.Changes...)
 	indices := make(map[string]int, len(changes))
 	for i := range changes {
-		indices[changes[i].Service] = i
+		if changes[i].Kind != KindRemove {
+			indices[changes[i].Service] = i
+		} // Orphans carry container names, not service keys.
 	}
 	// Queue semantic replacement events, not actions: restart actions do not
 	// themselves trigger another propagation wave.
