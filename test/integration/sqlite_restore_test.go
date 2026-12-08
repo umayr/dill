@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -24,8 +23,6 @@ func TestSQLiteOnlineBackupIsolatedRestore(t *testing.T) {
 	sourceCfg, destCfg := filepath.Join(t.TempDir(), "source.pkl"), filepath.Join(t.TempDir(), "dest.pkl")
 	writeSQLiteConfig(t, sourceCfg, root, env.engine, sourceStack, sourceVol)
 	writeSQLiteConfig(t, destCfg, root, env.engine, destStack, destVol)
-	cleanupStack(t, bin, sourceCfg, sourceStack)
-	cleanupStack(t, bin, destCfg, destStack)
 	for _, vol := range []string{sourceVol, backupVol, destVol} {
 		if volumeExists(t, env.engine, vol) {
 			t.Fatalf("fixture volume already exists: %s", vol)
@@ -37,6 +34,9 @@ func TestSQLiteOnlineBackupIsolatedRestore(t *testing.T) {
 			}
 		})
 	}
+	// Cleanup runs in reverse registration order: detach stacks before removing volumes.
+	cleanupStack(t, bin, sourceCfg, sourceStack)
+	cleanupStack(t, bin, destCfg, destStack)
 	runDill(t, true, bin, "-f", sourceCfg, "--timeout", testTimeout(), "up")
 	waitSQLiteReady(t, bin, sourceCfg)
 	assertMount(t, env.engine, sourceStack+"_app", sourceVol)
@@ -120,5 +120,3 @@ func assertMount(t *testing.T, engine, container, volume string) {
 	}
 	t.Fatalf("container %s lacks volume %s at /data", container, volume)
 }
-
-var _ = strings.TrimSpace
