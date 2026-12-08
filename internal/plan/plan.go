@@ -200,6 +200,7 @@ func compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackNa
 }
 func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, stackName string, selected map[string]bool, mounts map[string][]config.ResolvedSecret, target string, broker bool) (*Plan, error) {
 	var changes []Change
+	stoppedOwners := map[string]bool{}
 	desiredContainers := make(map[string]bool, len(cfg.Services))
 	for name, svc := range cfg.Services {
 		cn := svc.EffectiveContainerName(stackName, name)
@@ -251,6 +252,26 @@ func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, sta
 				if parent.ID == "" {
 					return nil, fmt.Errorf("network owner ID unknown")
 				}
+				statusSource, ok := engine.(interface {
+					ServiceStatus(context.Context, string) (*orchestrator.ContainerStatus, error)
+				})
+				if !ok {
+					return nil, fmt.Errorf("network owner state cannot be verified")
+				}
+				st, err := statusSource.ServiceStatus(ctx, parent.ID)
+				if err != nil {
+					return nil, err
+				}
+				if st == nil {
+					return nil, fmt.Errorf("network owner state unknown")
+				}
+				switch st.State {
+				case "running":
+				case "exited", "stopped", "configured", "created":
+					stoppedOwners[owner] = true
+				default:
+					return nil, fmt.Errorf("network owner %q is not available for reconciliation", owner)
+				}
 				cp.NamespaceID = parent.ID
 			}
 			svc = &cp
@@ -270,6 +291,13 @@ func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, sta
 			changes = append(changes, Change{Service: name, Kind: KindNoop})
 		} else {
 			changes = append(changes, Change{Service: name, Kind: KindRecreate, Diffs: diffs})
+		}
+	}
+
+	for i, c := range changes {
+		if stoppedOwners[c.Service] && c.Kind == KindNoop {
+			changes[i].Kind = KindRecreate
+			changes[i].Diffs = append(changes[i].Diffs, FieldDiff{Field: "networkOwnerState", Before: "stopped", After: "replace before reattaching consumers"})
 		}
 	}
 

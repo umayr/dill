@@ -58,6 +58,14 @@ func TestNetworkOwnerRealEngine(t *testing.T) {
 			t.Fatalf("%s net namespace %s != owner %s", service, got, old)
 		}
 	}
+	if out, err := up(); err != nil {
+		t.Fatalf("second up: %v %s", err, out)
+	}
+	for n, id := range ids {
+		if inspect(n, "{{.Id}}") != id {
+			t.Fatalf("unchanged namespace participant %q recreated", n)
+		}
+	}
 	write("301")
 	if out, err := up("vpn"); err == nil || !strings.Contains(out, "unselected service") {
 		t.Fatalf("subset should be refused: %v %s", err, out)
