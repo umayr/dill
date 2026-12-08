@@ -58,7 +58,7 @@ func TestPreparedCaptureChildIsBoundedAndCorrelated(t *testing.T) {
 			script := "#!/bin/sh\nset -eu\n" +
 				"test \"$1\" = _prepared-capture; test \"$2\" = up; test \"${3}\" = --contract; test \"$PWD\" = '" + strings.ReplaceAll(dir, "'", "'\\''") + "'\n" +
 				"test -z \"${DILL_CAPTURE_PRIVATE_SENTINEL:-}\"; test \"$DILL_PKL_PATH\" = '" + strings.ReplaceAll(pkl, "'", "'\\''") + "'\n" +
-				"for last; do :; done; test \"$last\" = --force-recreate\n" +
+				"for last; do :; done; test \"$last\" = never\n" +
 				"input=; IFS= read -r input || :; test \"$input\" = '" + string(expected) + "'\n" +
 				"printf '%s' '" + string(body) + "'\n"
 			if variant == "failed child" {

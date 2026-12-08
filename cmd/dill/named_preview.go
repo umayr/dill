@@ -181,7 +181,7 @@ func runNamedPreviewInvocation(ctx context.Context, args []string, out io.Writer
 	if reason != "" {
 		return fail(2, "invalid_input", reason)
 	}
-	if !qualifiedNativeHost() || (capture != nil && (broker != nil || inv.Operation != "up" || inv.Source != "brine" || !inv.NoPrune || !inv.ForceRecreate || inv.Pull != "never" || capture.owned.Mode != "update" || !capture.owned.Valid())) {
+	if !qualifiedNativeHost() || (capture != nil && (broker != nil || inv.Operation != "up" || inv.Source != "brine" || !inv.NoPrune || inv.ForceRecreate || inv.Pull != "never" || capture.owned.Mode != "update" || !capture.owned.Valid())) {
 		return fail(2, "invalid_input", "UNSUPPORTED_PREFLIGHT")
 	}
 	opts := commandOptions{ConfigFile: inv.ConfigFile, ConfigFileSet: true, StackName: inv.Stack, StackNameSet: true, Engine: inv.Engine, EngineSocket: inv.Socket, EngineSocketSet: true, Timeout: inv.Timeout, Quiet: true, ForceRecreate: inv.ForceRecreate, NoPrune: inv.NoPrune, operation: state}

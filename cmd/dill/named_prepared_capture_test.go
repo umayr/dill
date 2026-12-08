@@ -17,7 +17,7 @@ import (
 )
 
 func TestNamedPreparedCaptureKeepsPreviewAndEvidenceOnOneInvocation(t *testing.T) {
-	for _, variant := range []string{"exact", "private child", "explicit unix scheme", "changed owner", "unsafe input", "terminal write fails"} {
+	for _, variant := range []string{"exact", "private child", "explicit unix scheme", "changed owner", "unsafe input", "force not reviewed", "terminal write fails"} {
 		t.Run(variant, func(t *testing.T) {
 			f := newCoordinatedDocker(t, true)
 			cfg := syntheticConfig()
@@ -35,7 +35,10 @@ func TestNamedPreparedCaptureKeepsPreviewAndEvidenceOnOneInvocation(t *testing.T
 					}
 				}
 			}
-			a = append(a, "--pull=never", "--force-recreate", "--no-prune")
+			a = append(a, "--pull=never", "--no-prune")
+			if variant == "force not reviewed" {
+				a = append(a, "--force-recreate")
+			}
 			owned := operation.ManagedExpectation{Mode: "update", Resources: []operation.ManagedResource{{Kind: "container", Name: "app_web", ID: strings.Repeat("a", 64)}, {Kind: "network", Name: "app", ID: strings.Repeat("e", 64)}}}
 			if variant == "changed owner" {
 				owned.Resources[0].ID = strings.Repeat("9", 64)
@@ -92,13 +95,26 @@ func TestNamedPreparedCaptureKeepsPreviewAndEvidenceOnOneInvocation(t *testing.T
 			} else if err == nil || len(bound.Replacements) != 0 {
 				t.Fatal("exposed data from an unsuccessful capture", err)
 			}
+			if variant == "exact" {
+				var preview bytes.Buffer
+				if err := runNamedPreview(context.Background(), a, &preview); err != nil {
+					t.Fatal("checked preview unavailable", err)
+				}
+				var ordinary preflight.Result
+				if err := json.Unmarshal(preview.Bytes(), &ordinary); err != nil || ordinary.SelectionDigest == nil || *ordinary.SelectionDigest != bound.SelectionDigest {
+					t.Fatal("prepared capture changed the checked preview digest", err)
+				}
+			}
 			f.mu.Lock()
 			defer f.mu.Unlock()
 			expectedConnections, expectedEvidence := 1, 0
 			if ok || variant == "terminal write fails" {
 				expectedEvidence = 1
 			}
-			if variant == "unsafe input" {
+			if variant == "exact" {
+				expectedConnections = 2 // one qualified session per observation
+			}
+			if variant == "unsafe input" || variant == "force not reviewed" {
 				expectedConnections = 0
 			}
 			if f.writes != 0 || f.connections != expectedConnections || evidenceReads != expectedEvidence {

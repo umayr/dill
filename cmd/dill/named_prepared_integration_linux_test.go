@@ -120,7 +120,7 @@ func TestNativeDockerLockedPreparedCaptureIntegration(t *testing.T) {
 			label := []string{"--label", "dill.managed=true", "--label", "dill.stack=" + stack}
 			networkID := must(t, append(append([]string{"network", "create"}, label...), stack)...)
 			cleanup("network", networkID)
-			args := append([]string{"container", "create", "--pull=never", "--name", name, "--network", stack, "--label", "dill.service=web"}, label...)
+			args := append([]string{"container", "create", "--pull=never", "--name", name, "--network", stack, "--label", "dill.service=web", "--label", "dill.config-hash=" + strings.Repeat("7", 64)}, label...)
 			if variant == "mounted" {
 				args = append(args, "--tmpfs", "/scratch")
 			}
@@ -142,7 +142,7 @@ func TestNativeDockerLockedPreparedCaptureIntegration(t *testing.T) {
 			}
 			inv := []string{"up", "--contract", preflight.Version, "-f", compose, "-p", stack, "--engine", "docker", "--engine-socket", socket,
 				"--coordination-layout", coordination.NativeDockerLayout, "--coordination-daemon-id", daemon, "--coordination-state-dir", state, "--coordination-source", "brine",
-				"--pull=never", "--force-recreate", "--no-prune", "--timeout", "40s"}
+				"--pull=never", "--no-prune", "--timeout", "40s"}
 			owned := operation.ManagedExpectation{Mode: "update", Resources: []operation.ManagedResource{{Kind: "container", Name: name, ID: id}, {Kind: "network", Name: stack, ID: networkID}}}
 			var report bytes.Buffer
 			capture := namedPreparedCapture{owned: owned}

@@ -26,6 +26,7 @@ type preparedApplier struct {
 	current                  func() (preparedPolicy, error)
 	socket, daemon, stateDir string
 	execute                  PreparedExecutor
+	capture                  preparedCapture
 }
 
 func (p *preparedApplier) matches(record prepared.Record) bool {

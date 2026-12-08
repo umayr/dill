@@ -41,8 +41,9 @@ func cliPreparedCapture(exe, pkl, socket, daemon, state string) preparedCapture 
 			return prepared.BoundUpdate{}, err
 		}
 		args := deploymentCLIArgs("up", path, stack, socket, daemon, state, "")
+		// Preserve the checked preview's effective flags and selection digest.
+		// Only actions already requiring recreation can produce evidence.
 		args[0] = "_prepared-capture"
-		args = append(args, "--force-recreate")
 		cmd := exec.CommandContext(ctx, exe, args...)
 		cmd.Dir, cmd.Env, cmd.WaitDelay = filepath.Dir(path), []string{"DILL_PKL_PATH=" + pkl}, 2*time.Second
 		var output preparedCaptureOutput
