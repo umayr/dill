@@ -253,6 +253,9 @@ func runRm(ctx context.Context, opts commandOptions, args []string) error {
 		return err
 	}
 	if len(args) > 0 {
+		if err := config.CheckNamespaceSelection(st.Config, args); err != nil {
+			return err
+		}
 		if err := st.requireConfig("rm"); err != nil {
 			return err
 		}

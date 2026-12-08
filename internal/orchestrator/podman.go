@@ -332,7 +332,12 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 	if svc.User != "" {
 		s.User = svc.User
 	}
-	if svc.NetworkMode != "" {
+	if svc.NetworkOwner != "" {
+		if svc.NamespaceID == "" {
+			return "", fmt.Errorf("network namespace owner ID required")
+		}
+		s.NetNS = specgen.Namespace{NSMode: specgen.FromContainer, Value: svc.NamespaceID}
+	} else if svc.NetworkMode != "" {
 		s.NetNS = specgen.Namespace{NSMode: specgen.NamespaceMode(svc.NetworkMode)}
 	} else {
 		s.NetNS = specgen.Namespace{NSMode: specgen.Bridge}

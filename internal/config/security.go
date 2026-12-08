@@ -39,6 +39,9 @@ func ValidateRuntime(cfg *DillConfig) error {
 		if svc == nil {
 			return fmt.Errorf("service %q is nil", name)
 		}
+		if err := validateNetworkOwner(cfg, name, svc); err != nil {
+			return err
+		}
 		for dep, cond := range svc.Conditions {
 			d := cfg.Services[dep]
 			if d == nil {
