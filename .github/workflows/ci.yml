@@ -93,7 +93,7 @@ jobs:
           printf '%s  %s\n' b8eb56d4bec5d94b0da9f36df948c21fc3ec08ea2dfd0a6cd84a0c658f5c5117 "$binary" | sha256sum --check
           chmod 0700 "$binary"
           test "$("$binary" version)" = v0.17.0
-          DILL_TEST_LOCAL_STOP_V1_BINARY="$binary" go test -race -count=1 -v ./internal/coordination -run '^TestLocalStop(Root|Binding)'
+          DILL_TEST_LOCAL_STOP_V1_BINARY="$binary" go test -race -count=1 -v ./internal/coordination -run '^TestLocalStop(Root|Binding|Journal)'
       - name: Provision protected synthetic secret fixtures
         run: sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /srv/dill-secretfile-tests
       - name: Verify recovery from snapshot filesystem exhaustion
