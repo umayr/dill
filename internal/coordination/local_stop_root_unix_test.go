@@ -5,7 +5,10 @@ package coordination
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -70,6 +73,65 @@ func TestLocalStopRootInitializesAndRefusesLegacyOpen(t *testing.T) {
 	}
 	if !reflect.DeepEqual(state, snapshotTestLocalStopRoot(t, path)) {
 		t.Fatal("strict lookup, legacy refusal, or duplicate init changed root bytes or entries")
+	}
+}
+
+func TestLocalStopRootRejectsReleasedV1Opener(t *testing.T) {
+	binary := os.Getenv("DILL_TEST_LOCAL_STOP_V1_BINARY")
+	if binary == "" {
+		t.Skip("set DILL_TEST_LOCAL_STOP_V1_BINARY to the checksum-verified native v0.17.0 CLI")
+	}
+	if !filepath.IsAbs(binary) {
+		t.Fatal("expected an absolute native release path")
+	}
+	home := t.TempDir()
+	run := func(args ...string) ([]byte, int) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, binary, args...)
+		cmd.Dir = home
+		cmd.Env = []string{"HOME=" + home, "LC_ALL=C"}
+		out, err := cmd.Output()
+		if err == nil {
+			return out, 0
+		}
+		var exit *exec.ExitError
+		if ctx.Err() != nil || !errors.As(err, &exit) || len(exit.Stderr) != 0 {
+			t.Fatal("released CLI failed before structured result")
+		}
+		return out, exit.ExitCode()
+	}
+	if out, code := run("version"); code != 0 || strings.TrimSpace(string(out)) != "v0.17.0" {
+		t.Fatal("expected released Dill v0.17.0")
+	}
+	inspect := func(path string, code int, message string) {
+		t.Helper()
+		p := testLocalStopProfile()
+		out, actual := run("coordination", "inspect", "--state-dir", path, "--target-id", p.Target, "--stack", p.Stacks[0].Stack, "--timeout", "2s")
+		var response struct {
+			Version string  `json:"version"`
+			Record  *Record `json:"record"`
+			Error   string  `json:"error"`
+		}
+		if actual != code || json.Unmarshal(out, &response) != nil || response.Version != "dill.coordination/1" || response.Record != nil || response.Error != message {
+			t.Fatalf("released CLI did not report expected offline result (exit %d)", actual)
+		}
+	}
+	// Positive control: prove this binary reaches the old opener on this host.
+	legacy := filepath.Join(t.TempDir(), "legacy")
+	if err := os.Mkdir(legacy, 0700); err != nil {
+		t.Fatal(err)
+	}
+	inspect(legacy, 0, "")
+	path, binding := createTestLocalStopRoot(t)
+	before := snapshotTestLocalStopRoot(t, path)
+	inspect(path, 1, "Trusted coordination state unavailable.")
+	if !reflect.DeepEqual(before, snapshotTestLocalStopRoot(t, path)) {
+		t.Fatal("released opener changed the new root")
+	}
+	if _, err := inspectLocalStopRoot(path, binding); err != nil {
+		t.Fatal("legacy denial changed root eligibility")
 	}
 }
 
