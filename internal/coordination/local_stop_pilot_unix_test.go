@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"reflect"
 	"testing"
@@ -77,6 +79,61 @@ func runLocalStopPilot(ctx context.Context, path, root string, req localStopSele
 			return publishLocalStopResult(s, row, localStopResult{Binding: row.Seal, Outcome: "succeeded", Effects: "complete"})
 		})
 	})
+}
+
+func allowNativeStopPilot(grant, runner string, uid int) bool {
+	return grant == "1" && runner == "github-hosted" && uid == 0
+}
+
+// Use the retained native Docker connection and require the exact effect
+// response. Docker SDK v25 returns nil even on 304; the ordinary adapter
+// also accepts 404. Neither response can authorize a terminal result.
+func stopLocalStopPilotDocker(ctx context.Context, cli *http.Client, id string) error {
+	if !hexID(id, 64) {
+		return errLocalStopRoot
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, Endpoint+"/containers/"+id+"/stop?t=2", nil)
+	if err != nil {
+		return errLocalStopRoot
+	}
+	response, err := cli.Do(req)
+	if err != nil {
+		return errLocalStopRoot
+	}
+	if response.Body.Close() != nil || response.StatusCode != http.StatusNoContent {
+		return errLocalStopRoot
+	}
+	return nil
+}
+
+type localStopRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f localStopRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestLocalStopPilotOfflineNativeGuards(t *testing.T) {
+	if !allowNativeStopPilot("1", "github-hosted", 0) || allowNativeStopPilot("", "github-hosted", 0) ||
+		allowNativeStopPilot("1", "self-hosted", 0) || allowNativeStopPilot("1", "github-hosted", 1) {
+		t.Fatal("native fixture did not enforce explicit independent grant criteria")
+	}
+	id := testLocalStopProfile().Stacks[0].ContainerID
+	for _, status := range []int{204, 304, 404, 500} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			calls := 0
+			cli := &http.Client{Transport: localStopRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if req.Method != http.MethodPost || req.URL.String() != Endpoint+"/containers/"+id+"/stop?t=2" {
+					t.Fatal("not the exact native Stop request")
+				}
+				return &http.Response{StatusCode: status}, nil
+			})}
+			if stopLocalStopPilotDocker(context.Background(), cli, "unqualified-name") == nil || calls != 0 {
+				t.Fatal("non-immutable fixture ID reached the engine seam")
+			}
+			if err := stopLocalStopPilotDocker(context.Background(), cli, id); (err == nil) != (status == 204) || calls != 1 {
+				t.Fatal("ambiguous native Stop response mapped to success", err)
+			}
+		})
+	}
 }
 
 func TestLocalStopPilotOffline(t *testing.T) {

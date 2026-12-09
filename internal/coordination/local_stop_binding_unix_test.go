@@ -133,12 +133,12 @@ func TestLocalStopBindingInterruptedPublication(t *testing.T) {
 
 // The child either blocks inside the requested checkpoint or exits without
 // reporting readiness. No EOF or normal return can be mistaken for SIGKILL.
-func runLocalStopTestWriter(write func(context.Context, string, string, func(string) error) error) {
+func runLocalStopTestWriter(timeout time.Duration, write func(context.Context, string, string, func(string) error) error) {
 	phase := os.Getenv("DILL_TEST_STOP_WRITER_PHASE")
 	if phase == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	_ = write(ctx, os.Getenv("DILL_TEST_STOP_WRITER_PATH"), os.Getenv("DILL_TEST_STOP_WRITER_ROOT"), func(at string) error {
 		if at == phase {
@@ -154,11 +154,12 @@ func runLocalStopTestWriter(write func(context.Context, string, string, func(str
 	os.Exit(33)
 }
 
-func killLocalStopTestWriter(t *testing.T, ctx context.Context, test, phase, path, root string, whilePaused func()) {
+func killLocalStopTestWriter(t *testing.T, ctx context.Context, test, phase, path, root string, whilePaused func(), fixtureEnv ...string) {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^"+test+"$")
 	cmd.Env = []string{"LC_ALL=C", "DILL_TEST_STOP_WRITER_PHASE=" + phase,
 		"DILL_TEST_STOP_WRITER_PATH=" + path, "DILL_TEST_STOP_WRITER_ROOT=" + root}
+	cmd.Env = append(cmd.Env, fixtureEnv...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -202,7 +203,7 @@ func assertLocalStopAdmissionBusy(t *testing.T, ctx context.Context, path, root 
 
 func TestLocalStopBindingProcessDeath(t *testing.T) {
 	req := testLocalStopSelection(1, "app")
-	runLocalStopTestWriter(func(ctx context.Context, path, root string, checkpoint func(string) error) error {
+	runLocalStopTestWriter(5*time.Second, func(ctx context.Context, path, root string, checkpoint func(string) error) error {
 		return withLocalStopBindings(ctx, path, root, req, func(s *State, state localStopBindings, row localStopBinding) error {
 			s.fault = checkpoint
 			if err := publishLocalStopBinding(s, state, row); err != nil {

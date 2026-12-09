@@ -115,7 +115,7 @@ func TestLocalStopJournalInterrupted(t *testing.T) {
 
 func TestLocalStopJournalProcessDeath(t *testing.T) {
 	prior, req, next := testLocalStopSelection(1, "app"), testLocalStopSelection(2, "app"), testLocalStopSelection(3, "app")
-	runLocalStopTestWriter(func(ctx context.Context, path, root string, checkpoint func(string) error) error {
+	runLocalStopTestWriter(5*time.Second, func(ctx context.Context, path, root string, checkpoint func(string) error) error {
 		return testLocalStopEvidence(ctx, path, root, req, "succeeded", "complete", checkpoint)
 	})
 	unavailable := localStopOutcome{State: localStopUnavailable}
