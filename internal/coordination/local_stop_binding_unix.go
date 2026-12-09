@@ -59,59 +59,87 @@ func localStopSlot(s *State, target, stack string) string {
 type localStopBindings struct {
 	rows    map[string]localStopBinding
 	pending map[string]bool
+	heads   map[string][]string // stack token -> fixed reservation filenames
+	results map[string]localStopResult
 }
 
-// scanLocalStopBindings runs under the admission lock. No other caller can
-// publish concurrently. A linked, interrupted publish may fail strict file
-// validation; unavailable is safer than inferring that no request exists.
+// scanLocalStopBindings runs under the admission lock. Nothing can publish
+// concurrently. Validate names and byte bounds before interpreting evidence.
 func scanLocalStopBindings(s *State, p localStopProfile, root string, fixed map[string]bool) (localStopBindings, error) {
-	state := localStopBindings{rows: make(map[string]localStopBinding), pending: make(map[string]bool)}
-	slots, stacks := map[string]string{}, map[string]bool{}
+	state := localStopBindings{rows: make(map[string]localStopBinding), pending: make(map[string]bool),
+		heads: make(map[string][]string), results: make(map[string]localStopResult)}
+	slots, heads := map[string]string{}, map[string]string{}
 	for _, e := range p.Stacks {
 		stack := s.token("stack", e.Stack)
 		slots[localStopSlot(s, p.Target, stack)] = stack
-		stacks[stack] = true
+		for _, key := range localStopScopeKeys(s, p.Target, e) {
+			name := nameFor(key)
+			heads[name] = stack
+			state.heads[stack] = append(state.heads[stack], name)
+		}
 	}
-	maxEntries := len(fixed) + len(slots) + localStopBindingLimit
+	maxEntries := len(fixed) + len(slots) + len(heads) + 3*localStopBindingLimit
 	entries, err := s.dir.ReadDir(maxEntries + 1)
 	if (err != nil && !errors.Is(err, io.EOF)) || len(entries) > maxEntries {
 		return localStopBindings{}, errLocalStopRoot
 	}
-	seenFixed := 0
-	for _, e := range entries {
-		name := e.Name()
-		if fixed[name] {
-			seenFixed++
+	seen := make(map[string]bool, len(entries))
+	fd := int(s.dir.Fd())
+	for _, entry := range entries {
+		name := entry.Name()
+		seen[name] = true
+		if fixed[name] || heads[name] != "" {
 			continue
 		}
 		if stack, ok := slots[name]; ok {
-			if _, err := readLocalStopInitFile(int(s.dir.Fd()), name, localStopRootMaxFile); err != nil {
+			if _, err := readLocalStopInitFile(fd, name, localStopRootMaxFile); err != nil {
 				return localStopBindings{}, errLocalStopRoot
 			}
 			state.pending[stack] = true
 			continue
 		}
 		id, ok := strings.CutSuffix(name, localStopBindingSuffix)
-		if !ok || !localStopOperationID(id) || len(state.rows) == localStopBindingLimit {
+		if !ok {
+			continue // must match a known request's result/marker below
+		}
+		if !localStopOperationID(id) || len(state.rows) == localStopBindingLimit {
 			return localStopBindings{}, errLocalStopRoot
 		}
-		data, err := readLocalStopInitFile(int(s.dir.Fd()), name, localStopRootMaxFile)
+		data, err := readLocalStopInitFile(fd, name, localStopRootMaxFile)
 		var row localStopBinding
-		if err != nil || json.Unmarshal(data, &row) != nil || row.ID != id || row.Root != root || row.Target != p.Target ||
-			row.Version != localStopBindingVersion || !stacks[row.Stack] || !hexID(row.Selection, 64) ||
+		if err != nil || !decodeLocalStop(data, &row) || row.ID != id || row.Root != root || row.Target != p.Target ||
+			row.Version != localStopBindingVersion || len(state.heads[row.Stack]) == 0 || !hexID(row.Selection, 64) ||
 			!hmac.Equal([]byte(row.Seal), []byte(localStopSeal(s, row))) {
-			return localStopBindings{}, errLocalStopRoot
-		}
-		canonical, err := json.Marshal(row)
-		if err != nil || !bytes.Equal(canonical, data) {
 			return localStopBindings{}, errLocalStopRoot
 		}
 		state.rows[id] = row
 	}
-	if seenFixed != len(fixed) {
-		return localStopBindings{}, errLocalStopRoot
+	for name := range fixed {
+		if !seen[name] {
+			return localStopBindings{}, errLocalStopRoot
+		}
+	}
+	for name := range seen {
+		if fixed[name] || slots[name] != "" || heads[name] != "" {
+			continue
+		}
+		id, suffix, ok := strings.Cut(name, ".")
+		if !ok || state.rows[id].ID == "" || (suffix != "stop-binding" && suffix != "result" && suffix != "commit") {
+			return localStopBindings{}, errLocalStopRoot
+		}
+	}
+	if err := state.readJournal(s, seen, heads); err != nil {
+		return localStopBindings{}, err
 	}
 	return state, nil
+}
+
+func decodeLocalStop[T any](data []byte, v *T) bool {
+	if json.Unmarshal(data, v) != nil {
+		return false
+	}
+	canonical, err := json.Marshal(*v)
+	return err == nil && bytes.Equal(canonical, data)
 }
 
 func withLocalStopBindings(ctx context.Context, path, root string, req localStopSelection, visit func(*State, localStopBindings, localStopBinding) error) error {
@@ -156,18 +184,8 @@ func withLocalStopBindings(ctx context.Context, path, root string, req localStop
 	return visit(s, state, row)
 }
 
-// No terminal rows exist in this slice. A retained request is unresolved,
-// including before any reservation; it cannot authorize a Docker write.
 func inspectLocalStopBinding(ctx context.Context, path, root string, req localStopSelection) localStopLookup {
-	if err := withLocalStopBindings(ctx, path, root, req, func(_ *State, state localStopBindings, want localStopBinding) error {
-		if state.pending[want.Stack] || state.rows[want.ID] != want {
-			return errLocalStopRoot
-		}
-		return nil
-	}); err != nil {
-		return localStopUnavailable
-	}
-	return localStopUnresolved
+	return inspectLocalStopOutcome(ctx, path, root, req).State
 }
 
 func persistLocalStopBinding(ctx context.Context, path, root string, req localStopSelection) error {
@@ -179,8 +197,8 @@ func publishLocalStopBinding(s *State, state localStopBindings, row localStopBin
 		return errLocalStopRoot
 	}
 	for _, earlier := range state.rows {
-		if earlier.Stack == row.Stack {
-			return errLocalStopRoot // cannot clear/supersede unresolved evidence
+		if earlier.Stack == row.Stack && !state.results[earlier.ID].settled() {
+			return errLocalStopRoot // unresolved, unknown or partial evidence fences the scope
 		}
 	}
 	data, err := json.Marshal(row)

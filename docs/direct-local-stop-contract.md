@@ -1,6 +1,6 @@
 # Proposal: exact recovery for attended direct-local Stop
 
-**Design only. Not emitted by Dill v0.17.0, not an authority grant, and not a migration procedure.** Follow-up to [Dill #42](https://github.com/umayr/dill/issues/42) and [Brine #6](https://github.com/umayr/brine/issues/6). See [existing scope](daily-driver-operation-contracts.md), [operation v1](operation-v1.md), and [qualified coordination](local-mutation-coordination-design.md).
+**Proposed public contract. Not emitted by Dill v0.17.0, not an authority grant, and not a migration procedure.** Follow-up to [Dill #42](https://github.com/umayr/dill/issues/42) and [Brine #6](https://github.com/umayr/brine/issues/6). See [existing scope](daily-driver-operation-contracts.md), [operation v1](operation-v1.md), and [qualified coordination](local-mutation-coordination-design.md).
 
 ## Scope
 
@@ -58,6 +58,10 @@ Proposed for the disposable pilot only. One qualified daemon per root, one or tw
 Use a fixed, exclusive staging slot per enrollment, under that scope's lock, instead of the v1 random `.pending-*` naming in `State.replace`. A crashed writer can leave one slot, never a growing set of orphan names. A leftover slot fences writes; do not unlink it automatically. A reader may ignore an unrelated scope's staging slot, but must not interpret ambiguous state for its own request as terminal. It may report a prior exact terminal only if the allowed-state validation proves the leftover slot cannot concern that request. Do not rely on name counts alone: v2 must validate per-file type, ownership and data limits. Proposed limit is 4 KiB of serialized data per entry (including metadata), at most 1,646,592 logical bytes counting both names of a committed pair, not filesystem allocation or a general v1 limit. The root must account for every path written in fault and contention tests; if reusing a writer introduces another entry, revise the budget explicitly rather than ignoring it.
 
 No acknowledgement or re-key command in the pilot. Exhaustion or root-wide damage stops all writes; an unresolved request fences its own scope, not a separately verified enrolled stack. The affected pilot scope ends on those conditions; for evidence, retain the original root in place with unchanged physical identity and only authorized lookup where readable. Stop all cooperating writers and remove the opt-in write grant before decommissioning; preserve Brine intent and Dill bytes. Do not switch to a newly created or copied root on the same fixture to clear a fence. Subsequent testing may initialize a different disposable daemon/root with no claim about the earlier request. Same-target capacity rollover, evidence export/import as authority, and manual resolution of an interrupted production request require a separate design and approval.
+
+## Private journal fixture
+
+The private filesystem implementation can record synthetic reservation and result evidence in one locked visit. This is not an executor or an API: there is no resume after loss and no runtime caller. The three fixed reservation heads store the exact sealed binding. A result binds to that seal, and only the matching result/commit hard-link pair can report terminal axes. A staged write blocks lookup for that scope; an intact result without its commit remains unresolved. Committed `failed/partial` and `unknown/unknown` remain readable but fence that scope. An older settled result is looked up by its retained binding, not by the current head.
 
 ## Acceptance before any shipped claim
 
