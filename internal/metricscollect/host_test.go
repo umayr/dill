@@ -118,7 +118,7 @@ func TestHostUnavailablePreservesIndependentAggregate(t *testing.T) {
 				opened++
 				return file, tc.openErr
 			})
-			c := collector(t, BoundSources{Host: source, Inventory: inventory(owned(1)), Memory: memory})
+			c := collector(t, BoundSources{Host: source, Inventory: inventory(owned(1)), MemoryCallLimit: 1, Memory: memory})
 			checkMeasurements(t, collect(t, c), false, reading(1), reading(42))
 			want := 0
 			if tc.local {

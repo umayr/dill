@@ -42,7 +42,7 @@ func TestCallBudgetCancellationBeforeAndAfterAdmission(t *testing.T) {
 }
 
 func TestSharedCallBudgetFullScrapeAndOverspend(t *testing.T) {
-	for _, mode := range []string{"exact", "extra_binding_read", "extra_final_sample_read"} {
+	for _, mode := range []string{"exact", "extra_binding_read", "declared_double_cost", "unknown_cost", "extra_final_sample_read"} {
 		t.Run(mode, func(t *testing.T) {
 			var attempts, starts int
 			ids := make([]metricsmodel.ContainerIdentity, MaxSamples)
@@ -62,6 +62,12 @@ func TestSharedCallBudgetFullScrapeAndOverspend(t *testing.T) {
 						return BoundSources{}, err
 					}
 				}
+				limit := 1
+				if mode == "declared_double_cost" {
+					limit = 2
+				} else if mode == "unknown_cost" {
+					limit = 0
+				}
 				return BoundSources{
 					Host: newHostMemorySource(true, func(context.Context) (io.ReadCloser, error) {
 						attempts++
@@ -74,7 +80,7 @@ func TestSharedCallBudgetFullScrapeAndOverspend(t *testing.T) {
 						}
 						return inventory(ids...)(ctx, b, limit)
 					},
-					Memory: func(ctx context.Context, b ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+					MemoryCallLimit: limit, Memory: func(ctx context.Context, b ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 						if err := operation(b); err != nil {
 							t.Fatalf("unexpected budget refusal: %v", err)
 						}
@@ -93,6 +99,12 @@ func TestSharedCallBudgetFullScrapeAndOverspend(t *testing.T) {
 			switch mode {
 			case "extra_binding_read":
 				wantAttempts, wantStarts = 4, 4
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkMeasurements(t, s, true, reading(MaxSamples), metricsmodel.UintReading{})
+			case "declared_double_cost", "unknown_cost":
+				wantAttempts, wantStarts = 3, 3
 				if err != nil {
 					t.Fatal(err)
 				}

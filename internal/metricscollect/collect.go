@@ -63,6 +63,9 @@ type BoundSources struct {
 	Host      HostSource
 	Inventory func(ctx context.Context, budget ReadBudget, maxCandidates int) (Inventory, error)
 	Memory    func(ctx context.Context, budget ReadBudget, candidate metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error)
+	// MemoryCallLimit is the verified per-sample upper bound on upstream
+	// operations, including any separate identity checks. Zero is unqualified.
+	MemoryCallLimit int
 	// Release synchronously releases any retained binding resources (e.g. a
 	// pinned connection). It must not initiate requests or block on the
 	// daemon. It runs once before admission is released, even after timeout
@@ -229,9 +232,9 @@ func (a *acquisition) containers(sources BoundSources) metricsmodel.ContainerObs
 			return metricsmodel.ContainerObservation{}
 		}
 	}
-	// Even a single upstream call per sample must fit; don't start a known
-	// unaffordable set and turn a usable host/count observation into a breach.
-	if eligible > MaxSamples || eligible > a.upstream.callsLeft || missingIncarnation || sources.Memory == nil {
+	// Require the entire sample set to fit its qualified worst case. Use
+	// division so even an oversized declared limit cannot overflow.
+	if eligible > MaxSamples || missingIncarnation || sources.Memory == nil || sources.MemoryCallLimit <= 0 || eligible > a.upstream.callsLeft/sources.MemoryCallLimit {
 		return out // Count remains known; the whole set cannot be measured.
 	}
 	for i, row := range out.Candidates {
