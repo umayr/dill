@@ -1,0 +1,84 @@
+name: Direct-local Stop pilot
+
+on:
+  push:
+    branches: [test/brine-direct-local-stop-engine-pilot]
+
+permissions:
+  contents: read
+
+jobs:
+  native-stop-pilot:
+    if: github.repository == 'umayr/dill' && github.ref == 'refs/heads/test/brine-direct-local-stop-engine-pilot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify disposable native Docker before checkout
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -sm)" = 'Linux x86_64'
+          test ! -e /.dockerenv
+          test ! -e /run/.containerenv
+          test -x /usr/bin/docker
+          sudo systemctl is-active --quiet docker
+          daemon_pid=$(sudo systemctl show docker --property MainPID --value)
+          [[ "$daemon_pid" =~ ^[1-9][0-9]*$ ]]
+          test "$daemon_pid" -gt 1
+          test "$(sudo stat -c %u "/proc/$daemon_pid")" = 0
+          IFS= read -r daemon_comm < "/proc/$daemon_pid/comm"
+          test "$daemon_comm" = dockerd
+          test -S /var/run/docker.sock
+          test "$(stat -c %u /var/run/docker.sock)" = 0
+          for namespace in user pid mnt net; do
+            caller=$(readlink "/proc/$$/ns/$namespace")
+            test -n "$caller"
+            test "$caller" = "$(sudo readlink "/proc/$daemon_pid/ns/$namespace")"
+          done
+          umask 077
+          home=$(mktemp -d "$RUNNER_TEMP/dill-stop-pilot.XXXXXXXX")
+          mkdir -m 700 "$home/docker"
+          printf '%s\n' '{"auths":{}}' > "$home/docker/config.json"
+          daemon=$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$home" DOCKER_CONFIG="$home/docker" /usr/bin/docker \
+            --config "$home/docker" --host unix:///var/run/docker.sock info --format '{{.ID}}')
+          [[ "$daemon" =~ ^[A-Za-z0-9][A-Za-z0-9:-]{7,127}$ ]]
+          socket_identity=$(stat -c '%d:%i' /var/run/docker.sock)
+          printf '::add-mask::%s\n' "$daemon"
+          printf 'PILOT_HOME=%s\nPILOT_DAEMON=%s\nPILOT_PID=%s\nPILOT_SOCKET_ID=%s\n' \
+            "$home" "$daemon" "$daemon_pid" "$socket_identity" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4, observed in CI 48241643533
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5, observed in CI 48241643533
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run exactly the disposable native Stop fixture
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test ! -e /.dockerenv
+          test ! -e /run/.containerenv
+          CGO_ENABLED=0 go test -c -o "$PILOT_HOME/pilot.test" ./internal/coordination
+          docker_pilot() {
+            /usr/bin/env -i PATH=/usr/bin:/bin HOME="$PILOT_HOME" DOCKER_CONFIG="$PILOT_HOME/docker" /usr/bin/docker \
+              --config "$PILOT_HOME/docker" --host unix:///var/run/docker.sock "$@"
+          }
+          verify_daemon() {
+            test "$(sudo systemctl show docker --property MainPID --value)" = "$PILOT_PID" || return 1
+            test -S /var/run/docker.sock || return 1
+            test "$(stat -c '%u:%d:%i' /var/run/docker.sock)" = "0:$PILOT_SOCKET_ID" || return 1
+            test "$(docker_pilot info --format '{{.ID}}')" = "$PILOT_DAEMON"
+          }
+          verify_daemon
+          image='docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662'
+          docker_pilot pull --platform linux/amd64 "$image"
+          verify_daemon
+          sudo -n /usr/bin/env -i PATH=/usr/bin:/bin HOME="$PILOT_HOME" LC_ALL=C \
+            RUNNER_ENVIRONMENT=github-hosted DILL_TEST_NATIVE_STOP_PILOT=1 \
+            DILL_TEST_NATIVE_STOP_DAEMON="$PILOT_DAEMON" DILL_TEST_NATIVE_STOP_IMAGE="$image" \
+            "$PILOT_HOME/pilot.test" -test.run '^TestLocalStopPilotNativeDocker$' -test.count=1 -test.timeout=4m -test.v \
+            | tee "$PILOT_HOME/pilot.log"
+          grep -q '^    --- PASS: TestLocalStopPilotNativeDocker/loss=false ' "$PILOT_HOME/pilot.log"
+          grep -q '^    --- PASS: TestLocalStopPilotNativeDocker/loss=true ' "$PILOT_HOME/pilot.log"
