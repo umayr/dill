@@ -79,6 +79,21 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Verify offline direct-local Stop storage and released v1 refusal
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -sm)" = 'Linux x86_64'
+          umask 077
+          fixture=$(mktemp -d "$RUNNER_TEMP/dill-stop-offline.XXXXXXXX")
+          binary="$fixture/dill"
+          curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 90 \
+            https://github.com/umayr/dill/releases/download/v0.17.0/dill-linux-amd64 -o "$binary"
+          printf '%s  %s\n' b8eb56d4bec5d94b0da9f36df948c21fc3ec08ea2dfd0a6cd84a0c658f5c5117 "$binary" | sha256sum --check
+          chmod 0700 "$binary"
+          test "$("$binary" version)" = v0.17.0
+          DILL_TEST_LOCAL_STOP_V1_BINARY="$binary" go test -race -count=1 -v ./internal/coordination -run '^TestLocalStop(Root|Binding)'
       - name: Provision protected synthetic secret fixtures
         run: sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /srv/dill-secretfile-tests
       - name: Verify recovery from snapshot filesystem exhaustion

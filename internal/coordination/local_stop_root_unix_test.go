@@ -126,12 +126,25 @@ func TestLocalStopRootRejectsReleasedV1Opener(t *testing.T) {
 	inspect(legacy, 0, "")
 	path, binding := createTestLocalStopRoot(t)
 	before := snapshotTestLocalStopRoot(t, path)
-	inspect(path, 1, "Trusted coordination state unavailable.")
+	const wantRefusal = "Trusted coordination state unavailable."
+	inspect(path, 1, wantRefusal)
 	if !reflect.DeepEqual(before, snapshotTestLocalStopRoot(t, path)) {
 		t.Fatal("released opener changed the new root")
 	}
 	if _, err := inspectLocalStopRoot(path, binding); err != nil {
 		t.Fatal("legacy denial changed root eligibility")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request := testLocalStopSelection(1, "app")
+	if err := persistLocalStopBinding(ctx, path, binding, request); err != nil {
+		t.Fatal(err)
+	}
+	before = snapshotTestLocalStopRoot(t, path)
+	inspect(path, 1, wantRefusal)
+	if !reflect.DeepEqual(before, snapshotTestLocalStopRoot(t, path)) ||
+		inspectLocalStopBinding(ctx, path, binding, request) != localStopUnresolved {
+		t.Fatal("legacy denial changed exact request evidence")
 	}
 }
 
