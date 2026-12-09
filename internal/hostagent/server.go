@@ -44,6 +44,8 @@ type Config struct {
 	InventoryBackend                   InventoryBackend
 	InspectBackend                     InspectBackend
 	LogsBackend                        LogsBackend
+	ContainerMemory                    ContainerMemoryBackend
+	ContainerMetrics                   ContainerMetricsBackend
 }
 type Server struct {
 	c                      Config
@@ -55,6 +57,7 @@ type Server struct {
 	cursorKey              [32]byte
 	streams                chan struct{}
 	operations             chan struct{}
+	memory                 chan struct{}
 }
 
 func New(c Config) (*Server, error) {
@@ -82,7 +85,7 @@ func New(c Config) (*Server, error) {
 	}
 	pub := c.PrivateKey.Public().(ed25519.PublicKey)
 	h := sha256.Sum256(pub)
-	s := &Server{c: c, epoch: raw.EncodeToString(epoch), agentID: hex.EncodeToString(h[:]), public: raw.EncodeToString(pub), nonces: make(map[string]int64), streams: make(chan struct{}, 2), operations: make(chan struct{}, 16)}
+	s := &Server{c: c, epoch: raw.EncodeToString(epoch), agentID: hex.EncodeToString(h[:]), public: raw.EncodeToString(pub), nonces: make(map[string]int64), streams: make(chan struct{}, 2), operations: make(chan struct{}, 16), memory: make(chan struct{}, 1)}
 	if _, err := io.ReadFull(rand.Reader, s.cursorKey[:]); err != nil {
 		return nil, err
 	}
@@ -174,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, "", 400, "INVALID_REQUEST", "Invalid request.", false)
 		return
 	}
-	if r.Method != "POST" || r.URL.RawQuery != "" || r.URL.Path != "/v1/session" && r.URL.Path != "/v1/inventory" && r.URL.Path != "/v1/inspect" && r.URL.Path != "/v1/logs" && r.URL.Path != "/v1/reveal" {
+	if r.Method != "POST" || r.URL.RawQuery != "" || r.URL.Path != "/v1/session" && r.URL.Path != "/v1/inventory" && r.URL.Path != "/v1/inspect" && r.URL.Path != "/v1/logs" && r.URL.Path != "/v1/reveal" && r.URL.Path != ContainerMemoryPath && r.URL.Path != ContainerMetricsPath {
 		fail(w, id, 400, "INVALID_REQUEST", "Invalid request.", false)
 		return
 	}
@@ -190,12 +193,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, id, 400, "INVALID_REQUEST", "Invalid request.", false)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 32769))
+	var maxBody int64 = 32768
+	if r.URL.Path == ContainerMemoryPath || r.URL.Path == ContainerMetricsPath {
+		maxBody = 128
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		fail(w, id, 400, "INVALID_REQUEST", "Invalid request.", false)
 		return
 	}
-	if len(body) > 32768 {
+	if int64(len(body)) > maxBody {
 		fail(w, id, 413, "LIMIT_EXCEEDED", "Limit exceeded.", false)
 		return
 	}
@@ -217,6 +224,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/reveal" && s.c.RevealBackend != nil {
 		s.reveal(w, r, id, body)
+		return
+	}
+	if r.URL.Path == ContainerMemoryPath && s.ContainerMemoryEnabled() || r.URL.Path == ContainerMetricsPath && s.ContainerMetricsEnabled() {
+		s.containerStats(w, r, id, body)
 		return
 	}
 	if r.URL.Path != "/v1/session" {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ import (
 	"github.com/containers/podman/v5/pkg/specgen"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/umayr/dill/internal/config"
+	"github.com/umayr/dill/internal/coordination"
 	"github.com/umayr/dill/internal/log"
 	"github.com/umayr/dill/internal/secretfile"
 )
@@ -37,19 +39,28 @@ func podmanNotFound(err error) bool {
 }
 
 type PodmanEngine struct {
-	conn           context.Context
-	socket         string
-	disposable     bool
-	preparedImages preparedImageConstraint
+	conn            context.Context
+	socket          string
+	disposable      bool
+	broker          bool
+	brokerEndpoint  string
+	qualifiedBroker *coordination.PodmanTarget
+	preparedImages  preparedImageConstraint
 }
 
 func (p *PodmanEngine) EngineName() string { return "podman" }
 
 // EnforceDisposableVolumes is configured before concurrent deployment begins.
-func (p *PodmanEngine) EnforceDisposableVolumes() error { p.disposable = true; return nil }
+func (p *PodmanEngine) EnforceDisposableVolumes() error {
+	if p.broker {
+		return ErrDisposableUnsupported
+	}
+	p.disposable = true
+	return nil
+}
 
 func (p *PodmanEngine) EnforcePreparedImages(images map[string]PreparedImage) error {
-	if !p.disposable {
+	if !p.disposable && !p.broker {
 		return ErrDisposableUnavailable
 	}
 	return p.preparedImages.install(images)
@@ -90,6 +101,10 @@ func (p *PodmanEngine) operationContext(ctx context.Context) context.Context {
 }
 
 func (p *PodmanEngine) PullImage(ctx context.Context, img string, w io.Writer) error {
+	if err := pullSlots.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer pullSlots.Release(1)
 	if p.disposable {
 		return ErrDisposableUnsupported
 	}
@@ -173,12 +188,21 @@ func (p *PodmanEngine) StartServiceChecked(ctx context.Context, name string, svc
 }
 
 func (p *PodmanEngine) startService(ctx context.Context, name string, svc *config.Service, stackName string, secrets []config.ResolvedSecret, target string) (string, error) {
+	if svc.Privileged && !privilegeAuthorized(ctx, p) {
+		return "", ErrPrivilegeDenied
+	}
 	image, constrained, err := p.preparedImages.resolve(name, svc.Image)
-	if err != nil || (constrained && !p.disposable) {
+	if err != nil || (constrained && !p.disposable && !p.broker) {
 		return "", ErrDisposableUnavailable
 	}
-	if p.disposable {
-		if err := ValidateDisposableConfig(&config.DillConfig{Services: map[string]*config.Service{name: svc}}); err != nil {
+	if p.disposable || p.broker {
+		var profileErr error
+		if p.broker {
+			profileErr = validateBrokerService(svc)
+		} else {
+			profileErr = ValidateDisposableConfig(&config.DillConfig{Services: map[string]*config.Service{name: svc}})
+		}
+		if err := profileErr; err != nil {
 			return "", err
 		}
 		id, volumes, err := p.DisposableImage(ctx, image)
@@ -210,7 +234,7 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 	if err != nil {
 		return "", fmt.Errorf("service %s: %w", name, err)
 	}
-	volumes, err := config.NormalizeVolumes(svc.Volumes, svc.BaseDir)
+	volumes, err := svc.NormalizedVolumes()
 	if err != nil {
 		return "", fmt.Errorf("service %s: %w", name, err)
 	}
@@ -220,11 +244,13 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 	}
 
 	s := specgen.NewSpecGenerator(image, false)
-
-	containerName := svc.ContainerName
-	if containerName == "" {
-		containerName = stackName + "_" + name
+	applyBrokerPodmanNamespace(ctx, s)
+	if svc.Privileged {
+		yes := true
+		s.Privileged = &yes
 	}
+
+	containerName := svc.EffectiveContainerName(stackName, name)
 	s.Name = containerName
 
 	s.Labels = map[string]string{
@@ -237,10 +263,14 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 		return "", fmt.Errorf("service %s: %w", name, err)
 	} else {
 		s.Labels["dill.config-hash"] = hash
+		if svc.DownHookDigest != "" {
+			s.Labels["dill.down-hooks-sha256"] = svc.DownHookDigest
+		}
 	}
 	if len(secrets) > 0 {
 		s.Labels[SecretEnabledLabel] = "true"
 	}
+	applyBrokerLabels(ctx, s.Labels)
 	for k, v := range svc.Labels {
 		s.Labels[k] = v
 	}
@@ -265,7 +295,11 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 		switch vm.Type {
 		case "volume":
 			name := vm.EngineName(stackName)
-			if !vm.External && name != "" {
+			if vm.Declaration != nil {
+				if _, err := declared(ctx, p, name, stackName, *vm.Declaration, true); err != nil {
+					return "", err
+				}
+			} else if !vm.External && name != "" {
 				if err := p.EnsureVolume(ctx, name, stackName); err != nil {
 					return "", fmt.Errorf("service %s: %w", name, err)
 				}
@@ -288,6 +322,7 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 	for _, secret := range secrets {
 		s.Mounts = append(s.Mounts, specs.Mount{Type: "bind", Source: secret.HostPath, Destination: secret.Target, Options: []string{"ro"}})
 	}
+	s.Entrypoint = svc.Entrypoint
 	if len(svc.Command) > 0 {
 		s.Command = svc.Command
 	}
@@ -297,7 +332,12 @@ func (p *PodmanEngine) startService(ctx context.Context, name string, svc *confi
 	if svc.User != "" {
 		s.User = svc.User
 	}
-	if svc.NetworkMode != "" {
+	if svc.NetworkOwner != "" {
+		if svc.NamespaceID == "" {
+			return "", fmt.Errorf("network namespace owner ID required")
+		}
+		s.NetNS = specgen.Namespace{NSMode: specgen.FromContainer, Value: svc.NamespaceID}
+	} else if svc.NetworkMode != "" {
 		s.NetNS = specgen.Namespace{NSMode: specgen.NamespaceMode(svc.NetworkMode)}
 	} else {
 		s.NetNS = specgen.Namespace{NSMode: specgen.Bridge}
@@ -412,7 +452,7 @@ func (p *PodmanEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 	}
 	if data.State == nil || !data.State.Running {
 		if data.State != nil && data.State.ExitCode != 0 && data.RestartCount > 0 {
-			return false, fmt.Errorf("container %s is crash-looping (exit %d, %d restart(s))",
+			return false, fmt.Errorf("%w: container %s is crash-looping (exit %d, %d restart(s))", ErrConditionFailed,
 				name, data.State.ExitCode, data.RestartCount)
 		}
 		return false, nil
@@ -422,7 +462,7 @@ func (p *PodmanEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 			return false, nil
 		}
 		if data.State.Health.Status == "unhealthy" {
-			return false, fmt.Errorf("container %s is unhealthy", name)
+			return false, fmt.Errorf("%w: container %s is unhealthy", ErrConditionFailed, name)
 		}
 		return data.State.Health.Status == "healthy", nil
 	}
@@ -584,7 +624,7 @@ func (p *PodmanEngine) Logs(ctx context.Context, name string, logOpts LogOptions
 }
 
 func (p *PodmanEngine) InspectConfig(ctx context.Context, name string) (*LiveConfig, error) {
-	data, err := containers.Inspect(p.operationContext(ctx), name, nil)
+	data, err := p.inspectConfigData(ctx, name)
 	if err != nil {
 		if podmanNotFound(err) {
 			return nil, fmt.Errorf("%w: %s", ErrNotFound, name)
@@ -653,7 +693,7 @@ func (p *PodmanEngine) InspectConfig(ctx context.Context, name string) (*LiveCon
 	systemLabels := make(map[string]string)
 	if data.Config != nil {
 		for k, v := range data.Config.Labels {
-			if strings.HasPrefix(k, "dill.") {
+			if strings.HasPrefix(k, config.SystemLabelPrefix) {
 				systemLabels[k] = v
 			} else {
 				userLabels[k] = v
@@ -681,10 +721,19 @@ func (p *PodmanEngine) InspectConfig(ctx context.Context, name string) (*LiveCon
 		init = data.HostConfig.Init
 	}
 	user := ""
-	var command []string
+	var command, entrypoint []string
 	if data.Config != nil {
 		user = data.Config.User
 		command = data.Config.Cmd
+		entrypoint = data.Config.Entrypoint
+		// Older Podman servers flatten Config.Entrypoint to a string, losing
+		// argument boundaries. OCI Path + Args still preserves the actual argv.
+		if len(entrypoint) > 0 && data.Path != "" {
+			argv := append([]string{data.Path}, data.Args...)
+			if n := len(argv) - len(command); n > 0 && slices.Equal(argv[n:], command) {
+				entrypoint = argv[:n]
+			}
+		}
 	}
 
 	res := config.ResourceLimits{}
@@ -738,6 +787,7 @@ func (p *PodmanEngine) InspectConfig(ctx context.Context, name string) (*LiveCon
 		Networks:      networks,
 		User:          user,
 		HealthTest:    healthTest,
+		Entrypoint:    entrypoint,
 		Command:       command,
 		CapAdd:        capAdd,
 		Init:          init,
@@ -803,7 +853,7 @@ func (p *PodmanEngine) RemoveImage(ctx context.Context, image string, force bool
 // EnsureVolume creates a stack-owned volume with dill labels if it does not
 // exist. Existing volumes (including Compose-created ones) are left untouched.
 func (p *PodmanEngine) EnsureVolume(ctx context.Context, name, stackName string) error {
-	if p.disposable {
+	if p.disposable || p.broker {
 		if stackName == "" || name == "" {
 			return ErrDisposableOwnership
 		}

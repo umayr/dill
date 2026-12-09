@@ -57,7 +57,7 @@ func runLogs(ctx context.Context, opts commandOptions, args []string) error {
 			if !errors.Is(err, orchestrator.ErrNotFound) {
 				return fmt.Errorf("looking up service %q: %w", svc, err)
 			}
-			names = []string{serviceContainerName(sn, svc, cfg.Services[svc])}
+			names = []string{cfg.Services[svc].EffectiveContainerName(sn, svc)}
 		}
 	} else {
 		names, err = engine.ListStack(ctx, sn)

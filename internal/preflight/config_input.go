@@ -38,10 +38,7 @@ func ConfigInput(cfg *config.DillConfig, stack, operation string, flags Effectiv
 		if err != nil {
 			return Input{}, bad
 		}
-		container := svc.ContainerName
-		if container == "" {
-			container = stack + "_" + name
-		}
+		container := svc.EffectiveContainerName(stack, name)
 		v.Services = append(v.Services, ServiceInput{Name: name, ContainerName: container, DesiredConfigHash: original, DependsOn: append([]string{}, svc.DependsOn...), EffectivePullPolicy: "never", PreparedImageID: image})
 	}
 	v, err := v.normalized()

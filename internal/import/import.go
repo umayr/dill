@@ -26,10 +26,14 @@ var serviceName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var envName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 type service struct {
-	image  string
-	env    map[string]string
-	ports  []string
-	mounts []mount
+	networkOwner string
+	deps         []dependencyEdge
+	health       *importedHealthcheck
+	image        string
+	env          map[string]string
+	ports        []string
+	mounts       []mount
+	fields       serviceFields
 }
 type mount struct {
 	source, target string
@@ -68,12 +72,16 @@ func Convert(r io.Reader, schema string) ([]byte, error) {
 	if err := checkNode(doc.Content[0], 0, new(int)); err != nil {
 		return nil, err
 	}
-	root, err := mapping(doc.Content[0], "compose", "services", "version")
+	root, err := mapping(doc.Content[0], "compose", "services", "version", "volumes")
 	if err != nil {
 		return nil, err
 	}
 	if v := root["version"]; v != nil && (v.Kind != yaml.ScalarNode || v.Tag != "!!str") {
 		return nil, problem(v, "version must be a string")
+	}
+	declarations, err := parseExternalVolumes(root["volumes"])
+	if err != nil {
+		return nil, err
 	}
 	svcs := root["services"]
 	if svcs == nil || svcs.Kind != yaml.MappingNode || len(svcs.Content) == 0 {
@@ -88,24 +96,36 @@ func Convert(r io.Reader, schema string) ([]byte, error) {
 		if _, exists := services[key.Value]; exists {
 			return nil, problem(key, "duplicate service")
 		}
-		s, err := parseService(node)
+		s, err := parseService(node, declarations)
 		if err != nil {
 			return nil, err
 		}
 		services[key.Value] = s
 	}
-	if err := validateConverted(services); err != nil {
+	if err := validateConverted(services, declarations); err != nil {
 		return nil, fmt.Errorf("compose: translated configuration failed Dill runtime validation")
 	}
-	return render(schema, services), nil
+	return render(schema, services, declarations), nil
 }
 
 // Validate the translated values using the same normalizers as Dill. This does
 // not evaluate the output schema or prove equivalence with Compose behavior.
-func validateConverted(services map[string]service) error {
-	cfg := &config.DillConfig{Services: make(map[string]*config.Service, len(services))}
+func validateConverted(services map[string]service, declarations map[string]config.VolumeDeclaration) error {
+	cfg := &config.DillConfig{Services: make(map[string]*config.Service, len(services)), Volumes: declarations}
 	for name, s := range services {
-		svc := &config.Service{Image: s.image, Environment: s.env}
+		svc := &config.Service{Image: s.image, Environment: s.env, HealthCheck: s.health.runtimeConfig(), Conditions: map[string]config.DependencyCondition{}}
+		s.fields.apply(svc)
+		svc.NetworkOwner = s.networkOwner
+		for _, edge := range s.deps {
+			svc.DependsOn = append(svc.DependsOn, edge.service)
+			svc.Conditions[edge.service] = edge.condition
+			if edge.policy != (config.DependencyPolicy{}) {
+				if svc.Policies == nil {
+					svc.Policies = map[string]config.DependencyPolicy{}
+				}
+				svc.Policies[edge.service] = edge.policy
+			}
+		}
 		for _, p := range s.ports {
 			raw, err := json.Marshal(p)
 			if err != nil {
@@ -115,13 +135,23 @@ func validateConverted(services map[string]service) error {
 		}
 		for _, m := range s.mounts {
 			source := m.source
-			raw, err := json.Marshal(config.Mount{Type: "bind", Source: &source, Target: m.target, ReadOnly: m.readOnly})
+			typeName := "bind"
+			if _, ok := declarations[source]; ok {
+				typeName = "volume"
+			}
+			raw, err := json.Marshal(config.Mount{Type: typeName, Source: &source, Target: m.target, ReadOnly: m.readOnly})
 			if err != nil {
 				return err
 			}
 			svc.Volumes = append(svc.Volumes, raw)
 		}
 		cfg.Services[name] = svc
+	}
+	if err := config.BindVolumes(cfg); err != nil {
+		return err
+	}
+	if err := config.BindNetworkOwners(cfg); err != nil {
+		return err
 	}
 	return config.ValidateRuntime(cfg)
 }
@@ -191,9 +221,9 @@ func literal(n *yaml.Node, label string) (string, error) {
 	}
 	return n.Value, nil
 }
-func parseService(n *yaml.Node) (service, error) {
+func parseService(n *yaml.Node, declarations map[string]config.VolumeDeclaration) (service, error) {
 	var s service
-	m, err := mapping(n, "service", "image", "environment", "ports", "volumes")
+	m, err := mapping(n, "service", "image", "environment", "ports", "volumes", "depends_on", "healthcheck", "restart", "command", "entrypoint", "labels", "user", "network_mode")
 	if err != nil {
 		return s, err
 	}
@@ -203,6 +233,26 @@ func parseService(n *yaml.Node) (service, error) {
 	}
 	if strings.TrimSpace(s.image) == "" {
 		return s, problem(m["image"], "image must not be empty")
+	}
+	if v := m["network_mode"]; v != nil {
+		mode, e := literal(v, "network mode")
+		owner, ok := strings.CutPrefix(mode, "service:")
+		if e != nil || !ok || !serviceName.MatchString(owner) {
+			return s, problem(v, "only same-project service network ownership is supported")
+		}
+		s.networkOwner = owner
+	}
+	s.fields, err = parseServiceFields(m)
+	if err != nil {
+		return s, err
+	}
+	s.deps, err = parseDependencies(m["depends_on"])
+	if err != nil {
+		return s, err
+	}
+	s.health, err = parseHealthcheck(m["healthcheck"])
+	if err != nil {
+		return s, err
 	}
 	if e := m["environment"]; e != nil {
 		if e.Kind != yaml.MappingNode {
@@ -241,6 +291,12 @@ func parseService(n *yaml.Node) (service, error) {
 			return s, problem(volumes, "volumes must be a list of explicit bind mounts")
 		}
 		for _, v := range volumes.Content {
+			if external, ok, err := parseExternalMount(v, declarations); err != nil {
+				return s, err
+			} else if ok {
+				s.mounts = append(s.mounts, external)
+				continue
+			}
 			fields, err := mapping(v, "mount", "type", "source", "target", "read_only", "bind")
 			if err != nil {
 				return s, err
@@ -341,7 +397,7 @@ func pklString(s string) string {
 	b.WriteByte('"')
 	return b.String()
 }
-func render(schema string, services map[string]service) []byte {
+func render(schema string, services map[string]service, declarations map[string]config.VolumeDeclaration) []byte {
 	var b strings.Builder
 	fmt.Fprintf(&b, "amends %s\n\nconfig {\n  services {\n", pklString(schema))
 	names := make([]string, 0, len(services))
@@ -352,6 +408,25 @@ func render(schema string, services map[string]service) []byte {
 	for _, name := range names {
 		s := services[name]
 		fmt.Fprintf(&b, "    [%s] {\n      image = %s\n", pklString(name), pklString(s.image))
+		if len(s.deps) > 0 {
+			b.WriteString("      dependsOn = List(\n")
+			for _, edge := range s.deps {
+				fmt.Fprintf(&b, "        new Dependency { service = %s; condition = %s", pklString(edge.service), pklString(string(edge.condition)))
+				if edge.policy.Optional {
+					b.WriteString("; required = false")
+				}
+				if edge.policy.OnReplace != "" {
+					fmt.Fprintf(&b, "; onReplace = %s", pklString(edge.policy.OnReplace))
+				}
+				b.WriteString(" },\n")
+			}
+			b.WriteString("      )\n")
+		}
+		s.health.render(&b)
+		s.fields.render(&b)
+		if s.networkOwner != "" {
+			fmt.Fprintf(&b, "      networkOwner = %s\n", pklString(s.networkOwner))
+		}
 		if len(s.env) > 0 {
 			b.WriteString("      environment {\n")
 			keys := make([]string, 0, len(s.env))
@@ -377,12 +452,30 @@ func render(schema string, services map[string]service) []byte {
 		if len(s.mounts) > 0 {
 			b.WriteString("      volumes = List(\n")
 			for _, m := range s.mounts {
-				fmt.Fprintf(&b, "        new Mount { type = \"bind\"; source = %s; target = %s; readOnly = %t },\n", pklString(m.source), pklString(m.target), m.readOnly)
+				mountType := "bind"
+				if _, ok := declarations[m.source]; ok {
+					mountType = "volume"
+				}
+				fmt.Fprintf(&b, "        new Mount { type = %s; source = %s; target = %s; readOnly = %t },\n", pklString(mountType), pklString(m.source), pklString(m.target), m.readOnly)
 			}
 			b.WriteString("      )\n")
 		}
 		b.WriteString("    }\n")
 	}
-	b.WriteString("  }\n}\n")
+	b.WriteString("  }\n")
+	if len(declarations) > 0 {
+		b.WriteString("  volumes {\n")
+		volumeNames := make([]string, 0, len(declarations))
+		for n := range declarations {
+			volumeNames = append(volumeNames, n)
+		}
+		sort.Strings(volumeNames)
+		for _, n := range volumeNames {
+			d := declarations[n]
+			fmt.Fprintf(&b, "    [%s] { ownership = \"external\"; name = %s }\n", pklString(n), pklString(d.Name))
+		}
+		b.WriteString("  }\n")
+	}
+	b.WriteString("}\n")
 	return []byte(b.String())
 }

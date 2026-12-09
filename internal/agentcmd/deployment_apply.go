@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -23,6 +24,9 @@ func validApplyID(id string) bool {
 }
 func validDeployStack(name string) bool { return preflight.ValidName(name) && len(name) <= 128 }
 func validDeploymentStatus(r deploymentStatus) bool {
+	if r.Action != "" && !validLifecycleAction(r.Action) {
+		return false
+	}
 	if r.OperationID != "" && (!strings.HasPrefix(r.OperationID, "op_") || !validApplyID(strings.TrimPrefix(r.OperationID, "op_"))) {
 		return false
 	}
@@ -30,7 +34,7 @@ func validDeploymentStatus(r deploymentStatus) bool {
 	case "pending", "unknown":
 		return r.Effects == "unknown" && r.OperationID == ""
 	case "succeeded":
-		return r.Effects == "complete" && r.OperationID != ""
+		return (r.Effects == "complete" || r.Effects == "none") && r.OperationID != ""
 	case "failed":
 		return r.Effects == "none" || (r.Effects == "partial" && r.OperationID != "")
 	}
@@ -39,10 +43,14 @@ func validDeploymentStatus(r deploymentStatus) bool {
 
 type applyEndpoint struct {
 	previewEndpoint
-	history *deploymentHistory
-	down    func(context.Context, string, string) (preflight.Result, error)
-	apply   func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource)
-	slot    chan struct{}
+	broker           *brokerEndpoint
+	prepared         *preparedApplier
+	history          *deploymentHistory
+	down             func(context.Context, string, string) (preflight.Result, error)
+	apply            func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource)
+	slot             chan struct{}
+	lifecyclePreview map[string]func(context.Context, string, string) (preflight.Result, error)
+	lifecycleApply   map[string]func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource)
 }
 
 func ownership(mode string, previous deploymentRecord) operation.ManagedExpectation {
@@ -68,7 +76,11 @@ func (h *applyEndpoint) review(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid preview request", 400)
 		return
 	}
-	previous, mode := h.history.managed(stack)
+	previous, mode, plain := h.history.managedPlain(stack)
+	if !plain {
+		http.Error(w, "broker review required", 409)
+		return
+	}
 	stage, manifest, preview := fields["stageId"], fields["manifestSha256"], h.preview
 	if remove {
 		if mode != "update" || h.down == nil {
@@ -94,7 +106,7 @@ func (h *applyEndpoint) review(w http.ResponseWriter, r *http.Request) {
 		if mode == "create" {
 			w.Header().Set("X-Dill-Create-Enabled", "1")
 		}
-		if remove {
+		if remove || mode == "update" {
 			w.Header().Set("X-Dill-Prior-Request", previous.RequestID)
 		}
 	} else if remove {
@@ -111,9 +123,18 @@ const (
 )
 
 func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/v1/broker-secrets/") {
+		if h.broker == nil {
+			http.NotFound(w, r)
+		} else {
+			h.broker.ServeHTTP(w, r)
+		}
+		return
+	}
 	journal := r.Header.Values(journalHeader)
+	checked := r.URL.Path == "/v1/deploy/checked-apply"
 	fence := r.URL.Path == "/v1/deploy/fence"
-	bound := fence || r.URL.Path == "/v1/deploy/journal-apply"
+	bound := checked || fence || preparedPath(r.URL.Path) || r.URL.Path == "/v1/deploy/journal-apply" || lifecyclePath(r.URL.Path) != ""
 	if (bound || len(journal) != 0) && (len(journal) != 1 || !validApplyID(journal[0]) || journal[0] != h.history.journal) {
 		http.Error(w, "deployment journal does not match", http.StatusConflict)
 		return
@@ -121,6 +142,19 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(journalHeader, h.history.journal)
 	if h.history.nearCapacity() {
 		w.Header().Set(journalCapacityHeader, "low")
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/deploy/journal" {
+		if r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+			http.Error(w, "body not allowed", 400)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"journalId": h.history.journal})
+		return
+	}
+	if action := lifecyclePath(r.URL.Path); action != "" {
+		h.serveLifecycle(w, r, action)
+		return
 	}
 	if fence {
 		fields, ok := deploymentFields(w, r, "requestId", "stack", "confirm")
@@ -146,19 +180,30 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.URL.Path {
+	case preparedCandidatesPath, preparedApplyPath:
+		h.servePrepared(w, r)
+		return
 	case "/v1/deploy/preview", "/v1/deploy/remove-preview":
 		h.review(w, r)
 		return
-	case "/v1/deploy/apply", "/v1/deploy/journal-apply", "/v1/deploy/remove":
+	case "/v1/deploy/checked-apply", "/v1/deploy/apply", "/v1/deploy/journal-apply", "/v1/deploy/remove":
 	default:
 		id := strings.TrimPrefix(r.URL.Path, "/v1/deploy/operations/")
 		if !validApplyID(id) || r.URL.RawQuery != "" || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
 			http.NotFound(w, r)
 			return
 		}
-		status, ok := h.history.status(id)
-		if !ok {
+		status, found, prepared, available := h.history.lookupStatus(id)
+		if !available {
+			http.Error(w, "deployment journal outcome unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !found {
 			http.NotFound(w, r)
+			return
+		}
+		if prepared && len(journal) != 1 {
+			http.Error(w, "deployment journal does not match", http.StatusConflict)
 			return
 		}
 		writeDeploymentStatus(w, status)
@@ -170,6 +215,9 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if remove {
 		fields, ok = deploymentFields(w, r, "stack", "selectionDigest", "requestId", "confirm", "priorRequestId")
 		ok = ok && fields["confirm"] == "remove" && validApplyID(fields["priorRequestId"])
+	} else if checked {
+		fields, ok = deploymentFields(w, r, "stageId", "manifestSha256", "stack", "selectionDigest", "requestId", "confirm", "priorRequestId")
+		ok = ok && fields["confirm"] == "update" && validApplyID(fields["priorRequestId"]) && fields["priorRequestId"] != fields["requestId"] && validApplyID(fields["stageId"]) && preflight.ValidDigest("sha256:"+fields["manifestSha256"])
 	} else {
 		fields, ok = deploymentFields(w, r, "stageId", "manifestSha256", "stack", "selectionDigest", "requestId", "confirm")
 		ok = ok && (fields["confirm"] == "create" || fields["confirm"] == "update") && validApplyID(fields["stageId"]) && preflight.ValidDigest("sha256:"+fields["manifestSha256"])
@@ -186,16 +234,20 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, stack := fields["requestId"], fields["stack"]
+	previous, mode, plain := h.history.managedPlain(stack)
+	if !plain {
+		http.Error(w, "broker deployment required", 409)
+		return
+	}
 	if _, exists := h.history.status(id); exists {
 		http.Error(w, "request already recorded; check operation status", http.StatusConflict)
 		return
 	}
-	previous, mode := h.history.managed(stack)
 	stage, manifest, preview := fields["stageId"], fields["manifestSha256"], h.preview
 	if remove && mode == "update" && previous.RequestID == fields["priorRequestId"] {
 		mode, stage, manifest, preview = "remove", previous.StageID, previous.Manifest, h.down
 	}
-	if preview == nil || mode != fields["confirm"] {
+	if preview == nil || mode != fields["confirm"] || (checked && previous.RequestID != fields["priorRequestId"]) {
 		http.Error(w, "deployment not eligible; check operation status", 409)
 		return
 	}
@@ -252,12 +304,22 @@ func writeDeploymentStatus(w http.ResponseWriter, status deploymentStatus) {
 }
 
 func cliApply(exe, pkl, socket, daemon, state string) func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource) {
+	return cliApplyFor("", exe, pkl, socket, daemon, state)
+}
+func cliApplyFor(lifecycle, exe, pkl, socket, daemon, state string) func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource) {
 	return func(ctx context.Context, path, stack, selection, id, qualifiedTarget string, expected operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource) {
 		unknown := deploymentStatus{RequestID: id, Stack: stack, State: "unknown", Effects: "unknown"}
 		action := "up"
 		if expected.Mode == "remove" {
 			action = "down"
 		}
+		if lifecycle != "" {
+			if !validLifecycleAction(lifecycle) || expected.Mode != "update" {
+				return unknown, nil
+			}
+			action = lifecycle
+		}
+		unknown.Action = lifecycle
 		input, err := json.Marshal(expected)
 		if err != nil || !expected.Valid() || !preflight.ValidDigest(selection) {
 			return unknown, nil
@@ -275,6 +337,9 @@ func cliApply(exe, pkl, socket, daemon, state string) func(context.Context, stri
 			return unknown, nil
 		}
 		var result operation.Result
+		if exactManagedReceiptFields(out.buf.Bytes(), reflect.TypeOf(result)) != nil {
+			return unknown, nil
+		}
 		dec := json.NewDecoder(&out.buf)
 		dec.DisallowUnknownFields()
 		if dec.Decode(&result) != nil || dec.Decode(new(any)) != io.EOF || result.Version != operation.Version || result.Operation != action || result.Stack != stack || result.Target == nil ||
@@ -282,11 +347,14 @@ func cliApply(exe, pkl, socket, daemon, state string) func(context.Context, stri
 			result.Resources == nil || result.Errors == nil || result.ResourcesTruncated || !strings.HasPrefix(result.OperationID, "op_") || !validApplyID(strings.TrimPrefix(result.OperationID, "op_")) {
 			return unknown, nil
 		}
-		done := deploymentStatus{RequestID: id, Stack: stack, OperationID: result.OperationID, Effects: result.Effects}
+		done := deploymentStatus{RequestID: id, Stack: stack, OperationID: result.OperationID, Effects: result.Effects, Action: lifecycle}
 		switch {
-		case err == nil && result.Outcome == "succeeded" && result.Effects == "complete" && len(result.Errors) == 0 && len(result.Resources) > 0 && result.ManagedResources != nil:
+		case err == nil && result.Outcome == "succeeded" && (result.Effects == "complete" || (validLifecycleAction(action) && result.Effects == "none")) && len(result.Errors) == 0 && (len(result.Resources) > 0 || (validLifecycleAction(action) && result.Effects == "none")) && result.ManagedResources != nil:
 			owned := *result.ManagedResources
-			if (action == "down" && len(owned) != 0) || (action == "up" && !(operation.ManagedExpectation{Mode: "update", Resources: owned}).Valid()) {
+			if (action == "down" && len(owned) != 0) || (action != "down" && !(operation.ManagedExpectation{Mode: "update", Resources: owned}).Valid()) {
+				return unknown, nil
+			}
+			if lifecycle != "" && !sameManagedOwnership(expected.Resources, owned) {
 				return unknown, nil
 			}
 			done.State = "succeeded"

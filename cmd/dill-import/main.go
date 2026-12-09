@@ -10,7 +10,8 @@ import (
 	importer "github.com/umayr/dill/internal/import"
 )
 
-const defaultSchema = "package://pkg.ushd.ca/dill@0.5.0#/dill.pkl"
+// Pin the immutable source defining the importer's emitted fields, including networkOwner.
+const defaultSchema = "https://raw.githubusercontent.com/umayr/dill/3bb3eae73212097d690f668dc190e4365bd2920a/dill.pkl"
 
 func main() { os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr)) }
 

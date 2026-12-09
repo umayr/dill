@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -29,6 +30,7 @@ var ErrSecretDeployUnsupported = errors.New("file-secret deployment is unsupport
 // Open returns an engine owned by Deploy, which closes it. Callbacks must be safe
 // for concurrent invocation; a nil PullSink discards pull progress.
 type DeployOptions struct {
+	AllowPrivileged                        bool
 	Stack                                  string
 	Services                               []string
 	NoDeps, NoPrune, ForceRecreate, DryRun bool
@@ -79,6 +81,11 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	copyCfg.Services = make(map[string]*config.Service, len(cfg.Services))
 	for n, s := range cfg.Services {
 		cp := *s
+		digest, err := config.DownHookDigest(cfg, n)
+		if err != nil {
+			return err
+		}
+		cp.DownHookDigest = digest
 		copyCfg.Services[n] = &cp
 	}
 	selected := make(map[string]*config.Service)
@@ -92,8 +99,16 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			return nil
 		}
 		selected[n] = s
+		for _, dep := range hookPrerequisites(cfg, s.Hooks) {
+			if err := add(dep); err != nil {
+				return err
+			}
+		}
 		if !o.NoDeps {
 			for _, dep := range s.DependsOn {
+				if cfg.Services[dep] == nil && s.Policies[dep].Optional {
+					continue
+				}
 				if err := add(dep); err != nil {
 					return err
 				}
@@ -114,6 +129,9 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	}
 	if o.NoDeps && len(o.Services) > 0 {
 		for n, s := range selected {
+			if len(s.Policies) > 0 {
+				return fmt.Errorf("service %q: --no-deps cannot override dependency policies", n)
+			}
 			cp := *s
 			cp.DependsOn = nil
 			selected[n] = &cp
@@ -126,6 +144,11 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	}
 	if err := orchestrator.ValidateCapabilities(cfg.Engine, selected); err != nil {
 		return fmt.Errorf("capability preflight: %w", err)
+	}
+	for n, s := range selected {
+		cp := *s
+		cp.DependsOn = append(append([]string(nil), s.DependsOn...), hookPrerequisites(cfg, s.Hooks)...)
+		selected[n] = &cp
 	}
 	graph, err := dag.Build(selected)
 	if err != nil {
@@ -142,6 +165,19 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 		return errors.New("initialising engine: nil engine")
 	}
 	defer engine.Close()
+	for _, svc := range selected {
+		if svc.Privileged {
+			if !o.AllowPrivileged {
+				return orchestrator.ErrPrivilegeDenied
+			}
+			var err error
+			ctx, err = orchestrator.AuthorizePrivileged(ctx, engine)
+			if err != nil {
+				return err
+			}
+			break
+		}
+	}
 	sink := dag.MakePullSink(func(n string) dag.PullSink {
 		if o.PullSink != nil {
 			if s := o.PullSink(n); s != nil {
@@ -207,7 +243,19 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			}
 		}
 	}
-	filtered := &plan.Plan{Changes: make([]plan.Change, 0, len(p.Changes))}
+	chosen := map[string]bool{}
+	for n := range selected {
+		chosen[n] = true
+	}
+	for i, ch := range p.Changes {
+		if chosen[ch.Service] && o.ForceRecreate && ch.Kind == plan.KindNoop {
+			p.Changes[i].Kind = plan.KindRecreate
+		}
+	}
+	if err := plan.PropagateReplacements(p, cfg.Services, chosen); err != nil {
+		return err
+	}
+	filtered := &plan.Plan{Volumes: p.Volumes, Changes: make([]plan.Change, 0, len(p.Changes))}
 	for _, ch := range p.Changes {
 		if ch.Kind == plan.KindRemove {
 			if len(o.Services) == 0 && !o.NoPrune {
@@ -216,18 +264,24 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			continue
 		}
 		if _, ok := selected[ch.Service]; ok {
-			if o.ForceRecreate && ch.Kind == plan.KindNoop {
-				ch.Kind = plan.KindRecreate
-			}
 			filtered.Changes = append(filtered.Changes, ch)
 		}
 	}
+	filtered.PopulateHooks(cfg)
 	if o.Planned != nil {
 		o.Planned(filtered)
 	}
 	if o.DryRun {
 		return nil
 	}
+	if err := plan.CheckPreparedImages(ctx, filtered, selected, engine); err != nil {
+		return err
+	}
+	detach, owners, err := prepareNamespaceReplacement(ctx, engine, o.Stack, &copyCfg, filtered, sink)
+	if err != nil {
+		return err
+	}
+	graph.PinNamespaceOwners(owners)
 	var errs []error
 	for _, r := range intent.Resources {
 		if o.Progress != nil {
@@ -243,6 +297,8 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	actions := make(map[string]dag.Action, len(selected))
 	for _, ch := range filtered.Changes {
 		switch ch.Kind {
+		case plan.KindRestart:
+			actions[ch.Service] = dag.ActionRestart
 		case plan.KindCreate:
 			actions[ch.Service] = dag.ActionCreate
 		case plan.KindRecreate:
@@ -251,7 +307,42 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			actions[ch.Service] = dag.ActionNoop
 		}
 	}
-	return graph.Run(ctx, engine, o.Stack, o.Timeout, actions, o.Progress, sink)
+	for _, r := range detach.Resources {
+		if err := detach.Remove(ctx, engine, r); err != nil {
+			return fmt.Errorf("namespace detach incomplete; inspect retained services: %w", err)
+		}
+		actions[r.Service] = dag.ActionCreate
+	}
+	before := jobRun{cfg: cfg, engine: engine, stack: o.Stack}
+	var post []string
+	var ordered []string
+	for n := range actions {
+		ordered = append(ordered, n)
+	}
+	sort.Strings(ordered)
+	for _, n := range ordered {
+		a := actions[n]
+		if a == dag.ActionNoop || a == dag.ActionRestart {
+			continue
+		}
+		post = append(post, config.MatchedJobs(selected[n].Hooks, "afterUp", hookChange(a))...)
+	}
+	graph.BeforeAction(func(c context.Context, n string, a dag.Action) error {
+		if a == dag.ActionNoop || a == dag.ActionRestart {
+			return nil
+		}
+		return before.run(c, config.MatchedJobs(selected[n].Hooks, "beforeUp", hookChange(a)))
+	})
+	runCtx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	if err := graph.Run(runCtx, engine, o.Stack, o.Timeout, actions, o.Progress, sink); err != nil {
+		return err
+	}
+	after := jobRun{cfg: cfg, engine: engine, stack: o.Stack}
+	if err := after.run(runCtx, post); err != nil {
+		return fmt.Errorf("applied; verification failed (a no-op up does not rerun checks; inspect the target and use dill job for reviewed verification): %w", err)
+	}
+	return nil
 }
 
 // OpenDeployEngine opens an explicitly selected endpoint. Caller owns the result.

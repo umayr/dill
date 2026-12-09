@@ -50,7 +50,7 @@ func runPs(ctx context.Context, opts commandOptions, args []string) error {
 			seen[cs.Name] = true
 		}
 		for svcName, svc := range cfg.Services {
-			containerName := serviceContainerName(sn, svcName, svc)
+			containerName := svc.EffectiveContainerName(sn, svcName)
 			if seen[containerName] {
 				continue
 			}

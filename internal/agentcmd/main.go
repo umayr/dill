@@ -19,8 +19,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/umayr/dill/internal/brokersecret"
+	"github.com/umayr/dill/internal/coordination"
 	"github.com/umayr/dill/internal/hostagent"
 	"github.com/umayr/dill/internal/operation"
+	"github.com/umayr/dill/internal/preflight"
 	"github.com/umayr/dill/internal/serve"
 )
 
@@ -165,21 +168,34 @@ func (d dockerIdentity) InventoryInspect(ctx context.Context, id string) (hostag
 	}
 	return hostagent.InventoryContainer{ID: v.ID, Name: strings.TrimPrefix(v.Name, "/"), State: v.State.Status, Image: v.Config.Image, Labels: v.Config.Labels}, nil
 }
-func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error {
+func serveAgent(args []string, out, diagnostics io.Writer, combined bool, executors ...PreparedExecutor) error {
+	if len(executors) > 1 {
+		return errors.New("at most one combined prepared executor is supported")
+	}
+	var preparedExecutor PreparedExecutor
+	if len(executors) == 1 {
+		preparedExecutor = executors[0]
+	}
 	fs := flag.NewFlagSet("dill agent", flag.ContinueOnError)
 	fs.SetOutput(diagnostics)
 	listen := fs.String("socket", "", "private agent Unix socket")
-	httpsListen := fs.String("https-listen", "", "read-only HTTPS listener on a private IP:port (alternative to --socket)")
-	httpsDir := fs.String("https-dir", "", "absolute credential directory created by init-https")
+	httpsListen := fs.String("https-listen", "", "HTTPS listener on a private IP:port, read-only by default (alternative to --socket)")
+	httpsDir := fs.String("https-dir", "", "absolute monitor credential directory created by init-https")
 	httpsCert := fs.String("https-cert-file", "", "HTTPS certificate PEM file")
 	httpsKey := fs.String("https-key-file", "", "HTTPS private key PEM file")
-	httpsToken := fs.String("https-token-file", "", "owner-only HTTPS token file")
-	printPairing := fs.Bool("print-https-pairing", false, "print secret HTTPS pairing bundle to stdout and exit without listening")
+	httpsToken := fs.String("https-token-file", "", "owner-only HTTPS monitor token file")
+	httpsDeployToken := fs.String("https-deploy-token-file", "", "separately provisioned absolute owner-only HTTPS deploy token file; required for staging and deployment")
+	deployGrants := make(httpsDeployGrants)
+	fs.Func("https-deploy-grant", "enable one HTTPS deploy operation (repeatable; none by default)", deployGrants.add)
+	printPairing := fs.Bool("print-https-pairing", false, "print secret v1 HTTPS monitor pairing bundle to stdout and exit without listening")
 	stagingRoot := fs.String("https-staging-root", "", "opt-in private snapshot staging root (no deployment)")
 	stagingCatalog := fs.String("https-staging-catalog", "", "private snapshot catalog root; required with staging")
 	previewState := fs.String("https-preview-state", "", "opt-in trusted-project deployment preview with this shared native Docker coordination state")
 	previewPkl := fs.String("https-preview-pkl", "", "absolute operator-managed Pkl executable for deployment preview")
 	applyState := fs.String("https-apply-state", "", "opt-in checked stack creation; separate private operation history directory")
+	preparedStore := fs.String("https-prepared-store", "", "opt-in existing private prepared candidate store; requires explicit candidate grants")
+	brokerProfile := fs.String("https-broker-profile", "", "private broker operator profile bound to the existing Docker monitor enrollment")
+	brokerStore := fs.String("https-broker-store", "", "opt-in existing qualified Linux broker generation store; requires checked apply and explicit broker deploy grants")
 	engine := fs.String("engine-socket", "", "absolute Docker Unix socket path")
 	engineID := fs.String("engine-id", "", "enrolled engine UUID")
 	daemon := fs.String("daemon-id", "", "enrolled Docker daemon ID")
@@ -192,9 +208,21 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 	if (*stagingRoot == "") != (*stagingCatalog == "") || (*stagingRoot != "" && *httpsListen == "") {
 		return errors.New("snapshot staging requires HTTPS and both private staging and catalog roots")
 	}
+	if len(deployGrants) != 0 && *stagingRoot == "" {
+		return errors.New("HTTPS deploy grants require HTTPS staging configuration")
+	}
+	hasBrokerGrant := false
+	for name := range deployGrants {
+		if strings.HasPrefix(name, "broker-") {
+			hasBrokerGrant = true
+		}
+	}
+	if hasBrokerGrant && *brokerStore == "" {
+		return errors.New("broker grants require --https-broker-store")
+	}
 	var previewExecutable string
 	if *previewState != "" || *previewPkl != "" {
-		if !combined || runtime.GOOS != "linux" || *stagingRoot == "" || !filepath.IsAbs(*previewState) || !filepath.IsAbs(*previewPkl) {
+		if !combined || runtime.GOOS != "linux" || *stagingRoot == "" || !filepath.IsAbs(*previewState) || filepath.Clean(*previewState) != *previewState || !filepath.IsAbs(*previewPkl) {
 			return errors.New("deployment preview requires dill agent on Linux, HTTPS staging, an absolute coordination state directory and an absolute Pkl executable")
 		}
 		executable, err := os.Executable()
@@ -203,9 +231,54 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 		}
 		previewExecutable = executable
 	}
+	historyPeers := []string{*previewState, *stagingRoot, *stagingCatalog, *httpsDir}
+	for _, credential := range []string{*httpsCert, *httpsKey, *httpsToken, *key, *httpsDeployToken} {
+		if credential != "" {
+			historyPeers = append(historyPeers, filepath.Dir(credential))
+		}
+	}
 	if *applyState != "" && (previewExecutable == "" || !filepath.IsAbs(*applyState) || filepath.Clean(*applyState) != *applyState ||
-		*applyState == *previewState || *applyState == *stagingRoot || *applyState == *stagingCatalog || *applyState == *httpsDir) {
+		!separateDeploymentHistory(*applyState, historyPeers...)) {
 		return errors.New("deployment apply requires preview and a separate absolute private operation history directory")
+	}
+	var brokerProfileTarget, brokerProfileEndpoint string
+	if *brokerProfile != "" {
+		if *brokerStore == "" {
+			return errors.New("broker profile requires --https-broker-store")
+		}
+		target, endpoint, err := httpsBrokerProfile(*brokerProfile, *engine, *daemon)
+		if err != nil {
+			return err
+		}
+		brokerProfileTarget, brokerProfileEndpoint = target, endpoint
+	}
+	if *brokerStore != "" {
+		if *applyState == "" || previewExecutable == "" || !filepath.IsAbs(*brokerStore) || filepath.Clean(*brokerStore) != *brokerStore {
+			return errors.New("broker delivery requires Linux combined Dill, checked apply and an absolute existing broker store")
+		}
+		for _, p := range []string{*applyState, *previewState, *stagingRoot, *stagingCatalog, *httpsDir} {
+			if p != "" && (*brokerStore == p || strings.HasPrefix(*brokerStore, p+string(os.PathSeparator)) || strings.HasPrefix(p, *brokerStore+string(os.PathSeparator))) {
+				return errors.New("broker runtime store must be separate from other agent state")
+			}
+		}
+		if _, err := readPrivateHTTPSFile(filepath.Join(*applyState, "operations.json"), historyByteLimit); err != nil {
+			return errors.New("broker delivery requires an existing deployment journal; missing state cannot be recreated")
+		}
+		store, err := brokersecret.Open(*brokerStore)
+		if err != nil {
+			return errors.New("broker runtime store unavailable; provision explicitly, never reset used state")
+		}
+		if store.Close() != nil {
+			return errors.New("broker runtime store release failed")
+		}
+	}
+	preparedReady, err := checkPreparedStartup(*preparedStore, deployGrants, combined && runtime.GOOS == "linux" && preparedExecutor != nil,
+		*httpsListen != "" && *applyState != "" && previewExecutable != "", append(historyPeers, *applyState, *brokerStore)...)
+	if err != nil {
+		return err
+	}
+	if err := checkDeployGrantBackends(deployGrants, *stagingRoot != "", *previewState != "" && *previewPkl != "", *applyState != "" && *previewState != "" && *previewPkl != "", preparedReady); err != nil {
+		return err
 	}
 	if *httpsDir != "" {
 		if *httpsListen == "" || *httpsCert != "" || *httpsKey != "" || *httpsToken != "" || *key != "" {
@@ -227,7 +300,7 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 			return errors.New("HTTPS requires certificate, key and token files, without Unix listener or reveal")
 		}
 	} else {
-		if !filepath.IsAbs(*listen) || *httpsCert != "" || *httpsKey != "" || *httpsToken != "" || *printPairing {
+		if !filepath.IsAbs(*listen) || *httpsCert != "" || *httpsKey != "" || *httpsToken != "" || *httpsDeployToken != "" || *printPairing {
 			return errors.New("absolute Unix socket path required; HTTPS files require an HTTPS listener")
 		}
 		parent, err := os.Lstat(filepath.Dir(*listen))
@@ -264,6 +337,9 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 		cfg.RevealKey = ed25519.PublicKey(pub)
 		cfg.RevealBackend = dockerIdentity{client}
 	}
+	if *httpsListen != "" {
+		configureMonitorMemory(&cfg, *engine)
+	}
 	server, err := hostagent.New(cfg)
 	if err != nil {
 		return err
@@ -272,8 +348,16 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 		if *printPairing {
 			return exportPairing(out, *httpsListen, *httpsCert, *httpsKey, *httpsToken, cfg)
 		}
+		cert, monitorToken, err := httpsCredentials(*httpsListen, *httpsCert, *httpsKey, *httpsToken)
+		if err != nil {
+			return err
+		}
+		deployToken, err := readHTTPSDeployToken(*httpsDeployToken, monitorToken, *stagingRoot != "")
+		if err != nil {
+			return err
+		}
 		var staging, preview, apply http.Handler
-		if *stagingRoot != "" {
+		if len(deployGrants) != 0 {
 			stager, err := serve.NewCataloguedStager(*stagingRoot, *stagingCatalog)
 			if err != nil {
 				return errors.New("cannot initialize private HTTPS snapshot staging")
@@ -285,18 +369,48 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 				backend := previewEndpoint{stager, cliPreview(previewExecutable, *previewPkl, socket, *daemon, *previewState)}
 				preview = backend
 				if *applyState != "" {
-					history, err := openDeploymentHistory(*applyState, operation.Digest("dill-agent-deployment/1\x00"+socket+"\x00"+*daemon+"\x00"+*engineID))
+					history, err := openDeploymentHistory(*applyState, operation.Digest("dill-agent-deployment/1\x00"+socket+"\x00"+*daemon+"\x00"+*engineID), *brokerStore != "" || preparedReady)
 					if err != nil {
 						return err
 					}
 					defer history.dir.Close()
-					apply = &applyEndpoint{previewEndpoint: backend, history: history,
+					endpoint := &applyEndpoint{previewEndpoint: backend, history: history,
 						down:  cliPreviewFor("down", previewExecutable, *previewPkl, socket, *daemon, *previewState),
 						apply: cliApply(previewExecutable, *previewPkl, socket, *daemon, *previewState), slot: make(chan struct{}, 1)}
+					endpoint.lifecyclePreview = map[string]func(context.Context, string, string) (preflight.Result, error){}
+					endpoint.lifecycleApply = map[string]func(context.Context, string, string, string, string, string, operation.ManagedExpectation) (deploymentStatus, []operation.ManagedResource){}
+					for _, action := range []string{"start", "stop", "restart"} {
+						endpoint.lifecyclePreview[action] = cliPreviewFor(action, previewExecutable, *previewPkl, socket, *daemon, *previewState)
+						endpoint.lifecycleApply[action] = cliApplyFor(action, previewExecutable, *previewPkl, socket, *daemon, *previewState)
+					}
+					if *brokerStore != "" {
+						id, err := coordination.DockerIdentity(*daemon)
+						if err != nil {
+							return err
+						}
+						cli := brokerCLI{exe: previewExecutable, pkl: *previewPkl, socket: *engine, daemon: *daemon, state: *previewState, store: *brokerStore, profile: *brokerProfile, engine: "docker"}
+						endpoint.broker = &brokerEndpoint{stages: stager, history: history, slot: endpoint.slot, target: "sha256:" + id, endpoint: brokersecret.Digest([]byte(socket)), requirements: cli.requirements, prepare: cli.prepare, retire: cli.retire, review: cli.review, apply: cli.apply}
+						if *brokerProfile != "" {
+							endpoint.broker.target = brokerProfileTarget
+							endpoint.broker.endpoint = brokerProfileEndpoint
+							endpoint.broker.engine = "docker"
+						}
+					}
+					if preparedReady {
+						// On Linux, exec the already-running binary via its retained
+						// proc link, even if the installed pathname was replaced.
+						prepared, err := openPreparedAgent(*preparedStore, "/proc/self/exe", *previewPkl, socket, *daemon, *previewState, *engineID, *generation, deployGrants, preparedExecutor)
+						if err != nil {
+							return err
+						}
+						defer prepared.store.Close()
+						endpoint.prepared = prepared
+					}
+					apply = endpoint
 				}
 			}
 		}
-		return serveHTTPS(*httpsListen, *httpsCert, *httpsKey, *httpsToken, server, staging, preview, apply)
+		return serveHTTPS(*httpsListen, cert, authenticatedHTTPS(server, staging, preview, apply, monitorToken, deployToken, deployGrants))
 	}
 	// Never remove an existing path, including a stale socket or symlink.
 	if _, err = os.Lstat(*listen); !os.IsNotExist(err) {
@@ -314,15 +428,17 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool) error 
 }
 
 // Main runs the agent CLI without changing process-wide flags or exiting.
-func Main(args []string, out, diagnostics io.Writer, combined bool) int {
+func Main(args []string, out, diagnostics io.Writer, combined bool, executors ...PreparedExecutor) int {
 	var err error
 	switch {
 	case len(args) > 0 && args[0] == "init-https":
 		err = initHTTPS(args[1:], diagnostics)
 	case len(args) > 0 && args[0] == "journal-status":
 		err = runJournalStatus(args[1:], out, diagnostics)
+	case len(args) > 0 && args[0] == "journal-recovery":
+		err = runJournalRecovery(args[1:], out, diagnostics)
 	default:
-		err = serveAgent(args, out, diagnostics, combined)
+		err = serveAgent(args, out, diagnostics, combined, executors...)
 	}
 	if errors.Is(err, flag.ErrHelp) {
 		return 0

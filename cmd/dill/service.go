@@ -31,6 +31,9 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			return err
 		}
 	}
+	if err := config.CheckNamespaceSelection(st.Config, services); err != nil {
+		return err
+	}
 	sn := st.Name
 	capture, captureErr := opts.checkedCapture("stop", sn)
 	if captureErr != nil {
@@ -60,7 +63,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			return err
 		}
 		for _, svc := range services {
-			names = append(names, serviceContainerName(sn, svc, cfg.Services[svc]))
+			names = append(names, cfg.Services[svc].EffectiveContainerName(sn, svc))
 		}
 	} else {
 		names, err = engine.ListStack(ctx, sn)
@@ -75,9 +78,14 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 		}
 	}
 
+	order, err := ordinaryRemovalOrder(opts, st.Config, sn)
+	if err != nil {
+		return err
+	}
+	order.SortNames(names)
 	serviceForName := func(name string) string {
 		for _, svc := range services {
-			if serviceContainerName(sn, svc, st.Config.Services[svc]) == name {
+			if st.Config.Services[svc].EffectiveContainerName(sn, svc) == name {
 				return svc
 			}
 		}
@@ -103,6 +111,10 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 
 	var errs []error
 	for _, name := range names {
+		if err := order.Check(order.DeclaredService(name)); err != nil {
+			errs = append(errs, err)
+			continue
+		}
 		if opts.DryRun {
 			fmt.Fprintf(opts.output(), "would stop %s\n", name)
 			continue
@@ -116,6 +128,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			var err error
 			id, err = orchestrator.OwnedID(ctx, engine, name, sn, serviceForName(name))
 			if err != nil {
+				order.KeepPrerequisites(order.DeclaredService(name))
 				errs = append(errs, err)
 				continue
 			}
@@ -124,6 +137,7 @@ func runStop(ctx context.Context, opts commandOptions, services []string) error 
 			continue
 		}
 		if err := engine.StopService(ctx, id); err != nil && !errors.Is(err, orchestrator.ErrNotFound) {
+			order.KeepPrerequisites(order.DeclaredService(name))
 			errs = append(errs, &orchestrator.ResourceError{Operation: "stop", Resource: name, ID: id, Err: err})
 		}
 	}
@@ -174,6 +188,11 @@ func runDirectStart(ctx context.Context, opts commandOptions, args []string, res
 			return config.ErrSecretUnavailable
 		}
 	}
+	for n, s := range cfg.Services {
+		if s.NetworkOwner != "" && (selected[n] != nil || selected[s.NetworkOwner] != nil) {
+			return fmt.Errorf("use ordinary up to reconcile managed network owner %q and its consumers", s.NetworkOwner)
+		}
+	}
 	if *noDeps {
 		selected = withoutDependencies(selected)
 	}
@@ -201,7 +220,7 @@ func runDirectStart(ctx context.Context, opts commandOptions, args []string, res
 			if !ok || id == "" {
 				return errNamedCaptureUnavailable
 			}
-			ids[serviceContainerName(stack, service, svc)] = id
+			ids[svc.EffectiveContainerName(stack, service)] = id
 		}
 	} else {
 		ids, err = orchestrator.DirectStartIDs(ctx, engine, stack, selected, len(fs.Args()) == 0)
@@ -221,10 +240,7 @@ func runDirectStart(ctx context.Context, opts commandOptions, args []string, res
 			// subset restart mutation set. Preserve explicitly requested names.
 			requested := map[string]string{}
 			for _, service := range fs.Args() {
-				container := cfg.Services[service].ContainerName
-				if container == "" {
-					container = stack + "_" + service
-				}
+				container := cfg.Services[service].EffectiveContainerName(stack, service)
 				requested[container] = ids[container]
 			}
 			ids = requested

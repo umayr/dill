@@ -9,10 +9,19 @@ import (
 	"strings"
 
 	"github.com/umayr/dill/core"
+	"github.com/umayr/dill/internal/config"
 	"github.com/umayr/dill/internal/dag"
 	"github.com/umayr/dill/internal/operation"
 	"github.com/umayr/dill/internal/orchestrator"
 )
+
+// Checked operations use their compared intent; do not reinterpret its order.
+func ordinaryRemovalOrder(opts commandOptions, cfg *config.DillConfig, stack string) (*dag.RemovalOrder, error) {
+	if opts.operation != nil {
+		return nil, nil
+	}
+	return dag.NewRemovalOrder(cfg, stack)
+}
 
 func runDown(ctx context.Context, opts commandOptions, args []string) error {
 	fs := flag.NewFlagSet("down", flag.ContinueOnError)
@@ -31,6 +40,9 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 		if err := st.requireConfig("down"); err != nil {
 			return err
 		}
+	}
+	if err := config.CheckNamespaceSelection(st.Config, args); err != nil {
+		return err
 	}
 	sn := st.Name
 	capture, captureErr := opts.checkedCapture("down", sn)
@@ -55,34 +67,57 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 		}
 		targets := make([]orchestrator.RemovalTarget, 0, len(args))
 		for _, svc := range args {
-			targets = append(targets, orchestrator.RemovalTarget{Name: serviceContainerName(sn, svc, cfg.Services[svc]), Service: svc})
+			targets = append(targets, orchestrator.RemovalTarget{Name: cfg.Services[svc].EffectiveContainerName(sn, svc), Service: svc})
 		}
 		intent, err := orchestrator.CaptureRemovalIntent(ctx, engine, sn, targets)
 		if err != nil {
 			return err
 		}
+		order, err := ordinaryRemovalOrder(opts, cfg, sn)
+		if err != nil {
+			return err
+		}
+		order.SortResources(intent.Resources)
 		if err := opts.replaceRemovalIntent(intent, "remove", nil); err != nil {
 			return err
 		}
 		if !opts.DryRun {
+			if opts.operation != nil && len(cfg.Jobs) > 0 {
+				return errors.New("checked down hooks unavailable")
+			}
+			after, err := core.PrepareDownHooks(ctx, engine, intent, cfg)
+			if err != nil {
+				return err
+			}
 			var errs []error
 			for _, resource := range intent.Resources {
+				if err := order.Check(resource.Service); err != nil {
+					errs = append(errs, err)
+					continue
+				}
 				if !opts.Quiet {
 					printProgress(resource.Service, "stopping")
 				}
 				if err := intent.Remove(ctx, engine, resource); err != nil {
+					order.KeepPrerequisites(resource.Service)
 					errs = append(errs, err)
 				}
 			}
+			if len(errs) == 0 && after != nil {
+				return after()
+			}
 			return errors.Join(errs...)
 		}
-		for _, svc := range args {
-			fmt.Fprintf(opts.output(), "would stop and remove %s\n", svc)
+		for _, resource := range intent.Resources {
+			fmt.Fprintf(opts.output(), "would stop and remove %s\n", resource.Service)
 		}
 		return nil
 	}
 
 	if opts.operation != nil {
+		if st.Config != nil && len(st.Config.Jobs) > 0 {
+			return errors.New("checked down hooks unavailable")
+		}
 		var intent *orchestrator.RemovalIntent
 		if capture != nil {
 			intent = capture.removal
@@ -106,6 +141,9 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 		if opts.DryRun {
 			return nil
 		}
+		if _, err := core.PrepareDownHooks(ctx, engine, intent, nil); err != nil {
+			return err
+		}
 		if opts.operation.managed != nil {
 			// Managed removal applies the exact compared container intent only.
 			// Never call RemoveNetwork, even if the network is empty.
@@ -123,19 +161,24 @@ func runDown(ctx context.Context, opts commandOptions, args []string) error {
 			}
 			return errors.Join(errs...)
 		}
-		return dag.DownIntent(ctx, engine, intent, opts.downProgress(sn))
+		return dag.DownIntent(ctx, engine, intent, nil, opts.downProgress(sn))
 	}
 	if opts.DryRun {
 		names, err := engine.ListStack(ctx, sn)
 		if err != nil {
 			return fmt.Errorf("listing stack: %w", err)
 		}
+		order, err := dag.NewRemovalOrder(st.Config, sn)
+		if err != nil {
+			return err
+		}
+		order.SortNames(names)
 		for _, name := range names {
 			fmt.Fprintf(opts.output(), "would remove %s\n", name)
 		}
 		return nil
 	}
-	_, err = core.Down(ctx, engine, sn, opts.downProgress(sn))
+	_, err = core.DownWithConfig(ctx, engine, sn, st.Config, opts.downProgress(sn))
 	return err
 }
 
@@ -185,6 +228,11 @@ func runTeardown(ctx context.Context, opts commandOptions, args []string) error 
 	if err != nil {
 		return err
 	}
+	order, err := ordinaryRemovalOrder(opts, cfg, sn)
+	if err != nil {
+		return err
+	}
+	order.SortResources(intent.Resources)
 	imageIDs := map[string]string{}
 	var imageErrors []error
 	if !opts.DryRun || opts.operation != nil {
@@ -251,7 +299,7 @@ func runTeardown(ctx context.Context, opts commandOptions, args []string) error 
 		return listErr
 	}
 
-	errs := []error{listErr, dag.DownIntent(ctx, engine, intent, opts.downProgress(sn))}
+	errs := []error{listErr, dag.DownIntent(ctx, engine, intent, order, opts.downProgress(sn))}
 	errs = append(errs, imageErrors...)
 
 	for _, name := range vols {

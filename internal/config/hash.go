@@ -28,7 +28,7 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("normalizing ports: %w", err)
 	}
-	volumes, err := NormalizeVolumes(svc.Volumes, svc.BaseDir)
+	volumes, err := svc.NormalizedVolumes()
 	if err != nil {
 		return nil, fmt.Errorf("normalizing volumes: %w", err)
 	}
@@ -60,11 +60,16 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 		Volumes       []hashVolume
 		Ports         []PortBinding
 		Labels        map[string]string
+		Entrypoint    []string `json:",omitempty"`
 		Command       []string
+		NetworkOwner  string `json:",omitempty"`
 		NetworkMode   string
 		HealthCheck   *HealthCheck
 		User          string
 		Init          *bool
+		Conditions    map[string]DependencyCondition `json:",omitempty"`
+		Policies      map[string]DependencyPolicy    `json:",omitempty"`
+		Privileged    bool                           `json:",omitempty"`
 		CapAdd        []string
 		Devices       []string
 		Cpuset        string
@@ -78,11 +83,16 @@ func serviceHashPayload(stackName, name string, svc *Service) ([]byte, error) {
 		Volumes:       hashVolumes,
 		Ports:         ports,
 		Labels:        svc.Labels,
+		Entrypoint:    svc.Entrypoint,
 		Command:       svc.Command,
+		NetworkOwner:  svc.NetworkOwner,
 		NetworkMode:   svc.NetworkMode,
 		HealthCheck:   svc.HealthCheck,
 		User:          svc.User,
 		Init:          svc.Init,
+		Conditions:    svc.Conditions,
+		Policies:      svc.Policies,
+		Privileged:    svc.Privileged,
 		CapAdd:        svc.CapAdd,
 		Devices:       svc.Devices,
 		Cpuset:        svc.Cpuset,

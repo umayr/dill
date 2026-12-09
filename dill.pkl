@@ -46,7 +46,47 @@ class SecretGrant {
   mode: Int = 256
 }
 
+typealias UpChange = "create" | "replace" | "createOrReplace"
+
+open class Hook {
+  job: String
+}
+
+class UpHook extends Hook {
+  onChange: UpChange = "createOrReplace"
+}
+
+class LifecycleHooks {
+  beforeUp: Listing<UpHook> = new {}
+  afterUp: Listing<UpHook> = new {}
+  beforeDown: Listing<Hook> = new {}
+  afterDown: Listing<Hook> = new {}
+  beforeCreate: Listing<Hook> = new {}
+  afterCreate: Listing<Hook> = new {}
+  beforeUpdate: Listing<Hook> = new {}
+  afterUpdate: Listing<Hook> = new {}
+}
+
+class Job {
+  image: String
+  command: List<String>
+  user: String?
+  pullPolicy: "always" | "missing" | "never" = "missing"
+  environment: Mapping<String, String>?
+  dependsOn: List<String>?
+  afterJobs: List<String>?
+}
+
+typealias DependencyCondition = "started" | "healthy" | "completed"
+class Dependency {
+  service: String
+  condition: DependencyCondition
+  required: Boolean = true
+  onReplace: "none" | "restart" | "recreate" = "none"
+}
+
 class Service {
+  hooks: LifecycleHooks?
   image: String
   secrets: Listing<SecretGrant> = new {}
   containerName: String?
@@ -56,12 +96,15 @@ class Service {
   volumes: List<Mount | String>?
   ports: List<Port | String>?
   labels: Mapping<String, String>?
-  dependsOn: List<String>?
+  dependsOn: List<String | Dependency>?
+  entrypoint: List<String>?
   command: List<String>?
   networkMode: String?
+  networkOwner: String? // ordinary deployment: join this stack service by its inspected container ID
   healthcheck: HealthCheck?
   user: String?
   init: Boolean?
+  privileged: Boolean = false
   capAdd: List<String>?
   devices: List<String>?
   cpuset: String?
@@ -83,11 +126,22 @@ class Service {
   pidsLimit: Int?
 }
 
+typealias VolumeOwnership = "managed" | "external"
+class Volume {
+  ownership: VolumeOwnership = "managed"
+  name: String?
+  driver: String?
+  driverOptions: Mapping<String, String>?
+  labels: Mapping<String, String>?
+}
+
 class DillConfig {
+  volumes: Mapping<String, Volume> = new {}
   /// Stack name used for container labels and network naming.
   /// When omitted, a deterministic adjective-animal name is derived from the config file path.
   name: String?
   secrets: Listing<SecretRequirement> = new {}
+  jobs: Mapping<String, Job> = new {}
   services: Mapping<String, Service>
   /// Specify the container engine to use for this deployment
   engine: "podman" | "docker" = "podman"

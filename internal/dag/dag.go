@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,6 +23,7 @@ const (
 	ActionCreate   Action = iota // container does not exist; create fresh
 	ActionRecreate               // container exists but config changed; stop+remove+create
 	ActionNoop                   // container exists, config matches, already running; ensure it stays up
+	ActionRestart                // stop then start the same owned ID
 	ActionStart                  // container exists and is stopped; start it (used by start/restart)
 )
 
@@ -44,16 +46,26 @@ type PullSink interface {
 type MakePullSink func(service string) PullSink
 
 type node struct {
-	name string
-	svc  *config.Service
-	deps []*node
-	done chan struct{} // closed once the container is confirmed UP
+	launchedID                string // published by close(launched) after creation/inspection
+	name                      string
+	svc                       *config.Service
+	deps                      []*node
+	missingOptional           []string
+	softTarget                bool
+	failed                    chan struct{}
+	launched, completed       chan struct{}
+	waitCompletion, waitReady bool
+	done                      chan struct{} // closed once the container is confirmed UP
 }
 
 // Graph is a validated dependency graph of services.
+func (g *Graph) PinNamespaceOwners(ids map[string]string) { g.namespaceOwners = ids }
+
 type Graph struct {
-	nodes []*node
-	index map[string]*node
+	namespaceOwners map[string]string
+	nodes           []*node
+	index           map[string]*node
+	before          func(context.Context, string, Action) error
 }
 
 // Build constructs a Graph from the services map.
@@ -69,7 +81,7 @@ func Build(services map[string]*config.Service) (*Graph, error) {
 		n := &node{
 			name: name,
 			svc:  svc,
-			done: make(chan struct{}),
+			done: make(chan struct{}), failed: make(chan struct{}), launched: make(chan struct{}), completed: make(chan struct{}),
 		}
 		g.nodes = append(g.nodes, n)
 		g.index[name] = n
@@ -77,10 +89,27 @@ func Build(services map[string]*config.Service) (*Graph, error) {
 
 	// Second pass: wire dependencies.
 	for _, n := range g.nodes {
+		if owner := n.svc.NetworkOwner; owner != "" && (!slices.Contains(n.svc.DependsOn, owner) || g.index[owner] == nil || n.svc.Policies[owner].Optional) {
+			return nil, fmt.Errorf("service %q: network owner is required; --no-deps cannot bypass it", n.name)
+		}
 		for _, dep := range n.svc.DependsOn {
 			d, ok := g.index[dep]
 			if !ok {
+				if n.svc.Policies[dep].Optional {
+					n.missingOptional = append(n.missingOptional, dep)
+					continue
+				}
 				return nil, fmt.Errorf("service %q depends on %q which is not defined", n.name, dep)
+			}
+			if n.svc.Policies[dep].Optional {
+				d.softTarget = true
+			}
+			switch n.svc.Conditions[dep] {
+			case config.Completed:
+				d.waitCompletion = true
+			case config.Started:
+			default:
+				d.waitReady = true
 			}
 			n.deps = append(n.deps, d)
 		}
@@ -93,6 +122,9 @@ func Build(services map[string]*config.Service) (*Graph, error) {
 
 	return g, nil
 }
+
+// BeforeAction installs the deployment's pre-mutation job callback before Run.
+func (g *Graph) BeforeAction(f func(context.Context, string, Action) error) { g.before = f }
 
 // Run starts all services according to the provided action map. Services with
 // no shared dependencies start concurrently; each goroutine waits for its
@@ -116,6 +148,13 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 			return err
 		}
 	}
+	for _, n := range g.nodes {
+		if n.waitCompletion {
+			if _, ok := engine.(exitWaiter); !ok {
+				return fmt.Errorf("engine cannot observe dependency completion")
+			}
+		}
+	}
 	if err := engine.EnsureNetwork(ctx, stackName); err != nil {
 		return fmt.Errorf("creating stack network: %w", err)
 	}
@@ -125,13 +164,17 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 	var failures []error
 
 	eg, egCtx := errgroup.WithContext(ctx)
-	recordFailure := func(run func() error) func() error {
+	recordFailure := func(n *node, run func() error) func() error {
 		return func() error {
 			err := run()
 			if err != nil {
 				mu.Lock()
 				failures = append(failures, err)
 				mu.Unlock()
+				if errors.Is(err, orchestrator.ErrConditionFailed) && (n.softTarget || errors.Is(err, errBlockedBySoftFailure)) {
+					close(n.failed)
+					return nil // reported below, but do not cancel successful independent work
+				}
 			}
 			return err
 		}
@@ -139,21 +182,44 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 
 	for _, n := range g.nodes {
 		n := n
-		eg.Go(recordFailure(func() error {
+		eg.Go(recordFailure(n, func() error {
+			for _, dep := range n.missingOptional {
+				logger.Warn("optional dependency absent", "service", n.name, "dependency", dep)
+			}
 			// Wait for all dependencies to be UP.
 			for _, dep := range n.deps {
+				gate := dep.done
+				switch n.svc.Conditions[dep.name] {
+				case config.Started:
+					gate = dep.launched
+				case config.Completed:
+					gate = dep.completed
+				}
 				select {
-				case <-dep.done:
+				case <-dep.failed:
+					// A started edge remains satisfied even when the service later fails its health/exit gate.
+					select {
+					case <-gate:
+						break
+					default:
+						if !n.svc.Policies[dep.name].Optional {
+							return fmt.Errorf("%w: %w: %s blocked by %s", orchestrator.ErrConditionFailed, errBlockedBySoftFailure, n.name, dep.name)
+						}
+						logger.Warn("optional dependency condition failed", "service", n.name, "dependency", dep.name)
+					}
+				case <-gate:
 					logger.Debug("dependency ready", "service", n.name, "dep", dep.name)
 				case <-egCtx.Done():
 					return fmt.Errorf("service %q: waiting for dependency %q: %w", n.name, dep.name, egCtx.Err())
 				}
 			}
 
-			containerName := n.svc.ContainerName
-			if containerName == "" {
-				containerName = stackName + "_" + n.name
+			if g.before != nil {
+				if err := g.before(egCtx, n.name, actions[n.name]); err != nil {
+					return err
+				}
 			}
+			containerName := n.svc.EffectiveContainerName(stackName, n.name)
 
 			emit := func(status string) {
 				if prog != nil {
@@ -164,7 +230,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 			// Recheck before acting and bind mutations to the inspected ID, so a
 			// replacement container cannot be targeted by reusing the same name.
 			containerID := containerName
-			if action := actions[n.name]; action == ActionNoop || action == ActionStart || action == ActionRecreate {
+			if action := actions[n.name]; action == ActionNoop || action == ActionStart || action == ActionRestart || action == ActionRecreate {
 				live, err := engine.InspectConfig(egCtx, containerName)
 				if err != nil {
 					return fmt.Errorf("service %q: inspect before reconciliation: %w", n.name, err)
@@ -176,18 +242,66 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return fmt.Errorf("service %q: inspect returned an empty container ID", n.name)
 				}
 				containerID = live.ID
+				if bound := g.namespaceOwners[n.name]; bound != "" && bound != containerID {
+					return fmt.Errorf("network owner %q changed during replacement; retained", n.name)
+				}
 				if capturedIDs != nil && containerID != capturedIDs[n.name] {
 					return ErrCapturedSelectionChanged
 				}
 			}
 
+			desired := n.svc
+			if owner := n.svc.NetworkOwner; owner != "" {
+				parent := g.index[owner]
+				ownerID, err := orchestrator.OwnedID(egCtx, engine, parent.svc.EffectiveContainerName(stackName, owner), stackName, owner)
+				if err != nil {
+					return err
+				}
+				if ownerID == "" || parent.launchedID != ownerID {
+					return fmt.Errorf("network owner %s changed before consumer %s", owner, n.name)
+				}
+				if actions[n.name] != ActionCreate && actions[n.name] != ActionRecreate {
+					live, err := engine.InspectConfig(egCtx, containerID)
+					if err != nil {
+						return err
+					}
+					if live.NetworkMode != "container:"+ownerID {
+						return fmt.Errorf("service %q: stale network owner; reconcile with up", n.name)
+					}
+				}
+				cp := *n.svc
+				cp.NamespaceID = ownerID
+				desired = &cp
+			}
+
 			switch actions[n.name] {
 			case ActionNoop:
+				// Never replay a matching one-shot service just to observe its exit.
+				if n.waitCompletion {
+					st, err := engine.ServiceStatus(egCtx, containerID)
+					if err != nil || st == nil || st.State == "" {
+						return fmt.Errorf("unknown state for completion dependency %q", n.name)
+					}
+					if st.State == "exited" || st.State == "stopped" {
+						if n.waitReady {
+							return fmt.Errorf("dependency %q already exited before readiness", n.name)
+						}
+						n.launchedID = containerID
+						close(n.launched)
+						return waitSuccessfulExit(egCtx, engine, containerID, n)
+					}
+				}
 				emit("unchanged")
 				if err := engine.StartExisting(egCtx, containerID); err != nil {
 					return &orchestrator.ResourceError{Operation: "start service " + n.name, Resource: containerName, ID: containerID, Err: err}
 				}
 
+			case ActionRestart:
+				emit("restarting")
+				if err := engine.StopService(egCtx, containerID); err != nil {
+					return fmt.Errorf("stop for restart %s: %w", n.name, err)
+				}
+				fallthrough
 			case ActionStart:
 				emit("starting")
 				if err := engine.StartExisting(egCtx, containerID); err != nil {
@@ -206,7 +320,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
 				emit("recreating")
-				id, err := engine.StartService(egCtx, n.name, n.svc, stackName)
+				id, err := engine.StartService(egCtx, n.name, desired, stackName)
 				if err != nil {
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
@@ -220,7 +334,7 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
 				emit("creating")
-				id, err := engine.StartService(egCtx, n.name, n.svc, stackName)
+				id, err := engine.StartService(egCtx, n.name, desired, stackName)
 				if err != nil {
 					return fmt.Errorf("service %q: %w", n.name, err)
 				}
@@ -230,6 +344,11 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 				containerID = id
 			}
 
+			n.launchedID = containerID
+			close(n.launched)
+			if n.waitCompletion && !n.waitReady {
+				return waitSuccessfulExit(egCtx, engine, containerID, n)
+			}
 			// Poll until the container is ready.
 			hasHealthCheck := n.svc.HealthCheck != nil
 			pollStart := time.Now()
@@ -247,6 +366,9 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 				if ready {
 					emit("ready")
 					close(n.done)
+					if n.waitCompletion {
+						return waitSuccessfulExit(egCtx, engine, containerID, n)
+					}
 					return nil
 				}
 				elapsed := time.Since(pollStart)
@@ -277,8 +399,13 @@ func (g *Graph) run(ctx context.Context, engine orchestrator.Engine, stackName s
 		failures = append(failures, teardown(teardownCtx, engine, started, nil))
 		return errors.Join(failures...)
 	}
+	if err := errors.Join(failures...); err != nil {
+		return fmt.Errorf("partial deployment (successful services retained): %w", err)
+	}
 	return nil
 }
+
+var errBlockedBySoftFailure = errors.New("required dependency condition failed")
 
 // Down queries the engine for all containers in the stack and stops + removes them.
 // It does not require the config file — it relies solely on the dill.stack label.
@@ -296,6 +423,9 @@ func Down(ctx context.Context, engine DownEngine, stackName string, prog Progres
 }
 
 func DownWithEvents(ctx context.Context, engine DownEngine, stackName string, prog Progress, event DownEvent) error {
+	return DownWithHookEvents(ctx, engine, stackName, nil, prog, nil, event)
+}
+func DownWithHookEvents(ctx context.Context, engine DownEngine, stackName string, order *RemovalOrder, prog Progress, prepare func(*orchestrator.RemovalIntent) (func() error, error), event DownEvent) error {
 	names, err := engine.ListStack(ctx, stackName)
 	if err != nil {
 		return fmt.Errorf("listing stack %q: %w", stackName, err)
@@ -308,27 +438,62 @@ func DownWithEvents(ctx context.Context, engine DownEngine, stackName string, pr
 			event("capture", name, err)
 		}
 		if err != nil {
+			// A failed capture of an unrecognized name could be a renamed
+			// dependent. Without its service label no removals are safe to order.
+			service := order.DeclaredService(name)
+			if order != nil && service == "" {
+				return errors.Join(errors.Join(errs...), err)
+			}
+			order.KeepPrerequisites(service)
 			errs = append(errs, err)
 			continue
+		}
+		if len(captured.DownHookDigests) > 0 {
+			if intent.DownHookDigests == nil {
+				intent.DownHookDigests = map[string]string{}
+			}
+			for id, d := range captured.DownHookDigests {
+				intent.DownHookDigests[id] = d
+			}
 		}
 		intent.Resources = append(intent.Resources, captured.Resources...)
 	}
 	// Preserve legacy best-effort independent cleanup while never authorizing a
 	// failed ownership target. All identities are captured before any mutation.
-	errs = append(errs, downIntent(ctx, engine, intent, prog, event))
+	order.SortResources(intent.Resources)
+	var after func() error
+	if prepare != nil {
+		if len(errs) > 0 && len(intent.DownHookDigests) > 0 {
+			return errors.Join(errs...)
+		}
+		after, err = prepare(intent)
+		if err != nil {
+			return errors.Join(errors.Join(errs...), err)
+		}
+		if len(errs) > 0 {
+			after = nil
+		}
+	}
+	errs = append(errs, downIntentWithAfter(ctx, engine, intent, order, prog, event, after))
 	return errors.Join(errs...)
 }
 
 // DownIntent applies only identities captured before the caller confirmed.
 // Network removal retains the existing conservative adapter behavior.
-func DownIntent(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, prog Progress) error {
-	return downIntent(ctx, engine, intent, prog, nil)
+func DownIntent(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, order *RemovalOrder, prog Progress) error {
+	return downIntentWithAfter(ctx, engine, intent, order, prog, nil, nil)
 }
-
-func downIntent(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, prog Progress, event DownEvent) error {
+func downIntentWithAfter(ctx context.Context, engine DownEngine, intent *orchestrator.RemovalIntent, order *RemovalOrder, prog Progress, event DownEvent, after func() error) error {
 	var errs []error
 	for _, resource := range intent.Resources {
 		name := resource.Name
+		if err := order.Check(resource.Service); err != nil {
+			errs = append(errs, err)
+			if event != nil {
+				event("retain", name, err)
+			}
+			continue
+		}
 		if prog != nil {
 			prog(name, "removing")
 		}
@@ -337,8 +502,12 @@ func downIntent(ctx context.Context, engine DownEngine, intent *orchestrator.Rem
 			event("remove", name, err)
 		}
 		if err != nil {
+			order.KeepPrerequisites(resource.Service)
 			errs = append(errs, err)
 		}
+	}
+	if len(errs) == 0 && after != nil {
+		errs = append(errs, after())
 	}
 	err := engine.RemoveNetwork(ctx, intent.Stack)
 	if err != nil {
