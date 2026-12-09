@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -123,6 +126,94 @@ func TestLocalStopBindingInterruptedPublication(t *testing.T) {
 				if err := persistLocalStopBinding(ctx, path, root, testLocalStopSelection(3, "other")); err != nil {
 					t.Fatal("unlinked orphan fenced the unrelated enrolled stack")
 				}
+			}
+		})
+	}
+}
+
+func TestLocalStopBindingProcessDeath(t *testing.T) {
+	req := testLocalStopSelection(1, "app")
+	if phase := os.Getenv("DILL_TEST_STOP_BINDING_CHILD"); phase != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		pause := func() {
+			if _, err := os.Stdout.WriteString("ready\n"); err != nil {
+				os.Exit(31)
+			}
+			var b [1]byte
+			_, _ = os.Stdin.Read(b[:]) // parent keeps its pipe open until SIGKILL
+			os.Exit(32)
+		}
+		_ = withLocalStopBindings(ctx, os.Getenv("DILL_TEST_STOP_BINDING_PATH"), os.Getenv("DILL_TEST_STOP_BINDING_ROOT"), req,
+			func(s *State, state localStopBindings, row localStopBinding) error {
+				s.fault = func(checkpoint string) error {
+					if checkpoint == phase {
+						pause()
+					}
+					return nil
+				}
+				if err := publishLocalStopBinding(s, state, row); err != nil {
+					return err
+				}
+				if phase == "published" {
+					pause()
+				}
+				return errors.New("unexpected fixture phase")
+			})
+		os.Exit(33)
+	}
+	for _, phase := range []string{"local-stop-binding-staged", "local-stop-binding-linked", "published"} {
+		t.Run(phase, func(t *testing.T) {
+			path, root := createTestLocalStopRoot(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalStopBindingProcessDeath$")
+			cmd.Env = []string{"LC_ALL=C", "DILL_TEST_STOP_BINDING_CHILD=" + phase,
+				"DILL_TEST_STOP_BINDING_PATH=" + path, "DILL_TEST_STOP_BINDING_ROOT=" + root}
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdin.Close()
+			stdout, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			var ready [6]byte
+			if _, err := io.ReadFull(stdout, ready[:]); err != nil || string(ready[:]) != "ready\n" {
+				t.Fatal("child did not reach exact binding publication phase", err)
+			}
+			before := snapshotTestLocalStopRoot(t, path)
+			blocked, stopWaiting := context.WithTimeout(ctx, 80*time.Millisecond)
+			err = persistLocalStopBinding(blocked, path, root, testLocalStopSelection(2, "other"))
+			stopWaiting()
+			if err == nil || blocked.Err() != context.DeadlineExceeded {
+				t.Fatal("waiter did not wait for the active admission lock")
+			}
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			var exit *exec.ExitError
+			if err := cmd.Wait(); !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+				t.Fatal("child was not killed at the fixture boundary", err)
+			}
+			want := localStopUnavailable
+			if phase == "published" {
+				want = localStopUnresolved
+			}
+			if got := inspectLocalStopBinding(ctx, path, root, req); got != want ||
+				persistLocalStopBinding(ctx, path, root, testLocalStopSelection(3, "app")) == nil ||
+				!reflect.DeepEqual(before, snapshotTestLocalStopRoot(t, path)) {
+				t.Fatalf("post-death lookup or write did not preserve exact evidence: %s", got)
 			}
 		})
 	}
