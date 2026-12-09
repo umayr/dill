@@ -76,11 +76,18 @@ func localStopLockFiles(s *State, p localStopProfile) []string {
 	add(localStopAdmission)
 	add(localStopLegacyBootstrap)
 	for _, e := range p.Stacks {
-		add(s.stackKey(p.Target, s.token("stack", e.Stack)))
-		add(s.resourceKey(p.Target, Resource{Kind: "container", ID: s.token("resource:container", e.Container)}))
-		add(s.resourceKey(p.Target, Resource{Kind: "network", ID: s.token("resource:network", e.Bridge)}))
+		for _, key := range localStopScopeKeys(s, p.Target, e) {
+			add(key)
+		}
 	}
 	return files
+}
+
+func localStopScopeKeys(s *State, target string, e localStopEnrollment) [][32]byte {
+	return keysFor(s, Record{Target: target, Stack: s.token("stack", e.Stack), Resources: []Resource{
+		{Kind: "container", ID: s.token("resource:container", e.Container)},
+		{Kind: "network", ID: s.token("resource:network", e.Bridge)},
+	}})
 }
 
 func localStopRootBinding(s *State, data []byte) (string, error) {
@@ -175,45 +182,63 @@ func readLocalStopInitFile(dir int, name string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// inspectLocalStopRoot opens the initialized, otherwise empty root read-only.
-// It validates only initialization state; future receipt support must extend
-// the allowlist deliberately. No missing entry can cause a write or bootstrap.
-func inspectLocalStopRoot(path, expectedBinding string) (localStopProfile, error) {
+// openLocalStopRoot pins and authenticates only the initialized metadata and
+// existing locks. A caller must also check the directory's full allowlist.
+func openLocalStopRoot(path, expectedBinding string) (*State, localStopProfile, map[string]bool, error) {
 	var profile localStopProfile
 	if !filepath.IsAbs(path) || len(expectedBinding) != 71 || expectedBinding[:7] != "sha256:" || !hexID(expectedBinding[7:], 64) {
-		return profile, errLocalStopRoot
+		return nil, profile, nil, errLocalStopRoot
 	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
-		return profile, errLocalStopRoot
+		return nil, profile, nil, errLocalStopRoot
 	}
 	s := &State{dir: os.NewFile(uintptr(fd), "local Stop root")}
-	defer s.Close()
+	opened := false
+	defer func() {
+		if !opened {
+			closeLocalStopRoot(s)
+		}
+	}()
 	if !privateLocalStopDir(fd) {
-		return profile, errLocalStopRoot
+		return nil, profile, nil, errLocalStopRoot
 	}
 	s.key, err = readLocalStopInitFile(fd, localStopKeyName, 32)
-	defer clear(s.key)
 	if err != nil || len(s.key) != 32 {
-		return profile, errLocalStopRoot
+		return nil, profile, nil, errLocalStopRoot
 	}
 	data, err := readLocalStopInitFile(fd, localStopProfileName, localStopRootMaxFile)
 	if err != nil || json.Unmarshal(data, &profile) != nil {
-		return localStopProfile{}, errLocalStopRoot
+		return nil, localStopProfile{}, nil, errLocalStopRoot
 	}
 	canonical, err := encodeLocalStopProfile(profile)
 	binding, bindingErr := localStopRootBinding(s, data)
 	if err != nil || !bytes.Equal(data, canonical) || bindingErr != nil || binding != expectedBinding {
-		return localStopProfile{}, errLocalStopRoot
+		return nil, localStopProfile{}, nil, errLocalStopRoot
 	}
-	locks := localStopLockFiles(s, profile)
 	allowed := map[string]bool{localStopKeyName: true, localStopProfileName: true}
-	for _, lock := range locks {
+	for _, lock := range localStopLockFiles(s, profile) {
 		if _, err := readLocalStopInitFile(fd, lock, 0); err != nil {
-			return localStopProfile{}, errLocalStopRoot
+			return nil, localStopProfile{}, nil, errLocalStopRoot
 		}
 		allowed[lock] = true
 	}
+	opened = true
+	return s, profile, allowed, nil
+}
+
+func closeLocalStopRoot(s *State) {
+	clear(s.key)
+	_ = s.Close()
+}
+
+// inspectLocalStopRoot accepts only initialized, otherwise empty state.
+func inspectLocalStopRoot(path, expectedBinding string) (localStopProfile, error) {
+	s, profile, allowed, err := openLocalStopRoot(path, expectedBinding)
+	if err != nil {
+		return localStopProfile{}, err
+	}
+	defer closeLocalStopRoot(s)
 	entries, err := s.dir.ReadDir(len(allowed) + 1)
 	if (err != nil && !errors.Is(err, io.EOF)) || len(entries) != len(allowed) {
 		return localStopProfile{}, errLocalStopRoot
