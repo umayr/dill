@@ -172,8 +172,15 @@ func readLocalStopPair(fd int, name, marker string) ([]byte, error) {
 // ID cannot be used to finish a previous interrupted attempt.
 func recordLocalStopEvidence(s *State, state localStopBindings, row localStopBinding, outcome, effects string) error {
 	r := localStopResult{Binding: row.Seal, Outcome: outcome, Effects: effects}
+	if !r.valid() || reserveLocalStopEvidence(s, state, row) != nil {
+		return errLocalStopRoot
+	}
+	return publishLocalStopResult(s, row, r)
+}
+
+func reserveLocalStopEvidence(s *State, state localStopBindings, row localStopBinding) error {
 	heads := state.heads[row.Stack]
-	if !r.valid() || len(heads) != 3 || publishLocalStopBinding(s, state, row) != nil {
+	if len(heads) != 3 || publishLocalStopBinding(s, state, row) != nil {
 		return errLocalStopRoot
 	}
 	fd := int(s.dir.Fd())
@@ -188,8 +195,19 @@ func recordLocalStopEvidence(s *State, state localStopBindings, row localStopBin
 			return errLocalStopRoot
 		}
 	}
+	return nil
+}
+
+// Caller holds scope and admission; only the original admitted visit may
+// publish a terminal result. The immutable names cannot be replaced.
+func publishLocalStopResult(s *State, row localStopBinding, r localStopResult) error {
+	if r.Binding != row.Seal || !r.valid() {
+		return errLocalStopRoot
+	}
+	fd := int(s.dir.Fd())
+	slot := localStopSlot(s, row.Target, row.Stack)
 	r.Seal = r.seal(s)
-	data, _ = json.Marshal(r)
+	data, _ := json.Marshal(r)
 	name, marker := resultName(row.ID, false), commitName(row.ID, false)
 	if writeLocalStopInitFile(fd, slot, data) != nil || s.dir.Sync() != nil || s.checkpoint("local-stop-result-staged") != nil ||
 		unix.Linkat(fd, slot, fd, name, 0) != nil || s.dir.Sync() != nil ||

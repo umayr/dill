@@ -142,11 +142,21 @@ func decodeLocalStop[T any](data []byte, v *T) bool {
 	return err == nil && bytes.Equal(canonical, data)
 }
 
-func withLocalStopBindings(ctx context.Context, path, root string, req localStopSelection, visit func(*State, localStopBindings, localStopBinding) error) error {
+type localStopBindingVisit func(*State, localStopBindings, localStopBinding) error
+
+func withLocalStopBindings(ctx context.Context, path, root string, req localStopSelection, visit localStopBindingVisit) error {
+	return withLocalStopScope(ctx, path, root, req, func(_ localStopEnrollment, underAdmission func(localStopBindingVisit) error) error {
+		return underAdmission(visit)
+	})
+}
+
+// underAdmission is valid only synchronously inside visit. It is acquired
+// after all scope locks and can be released without releasing those locks.
+func withLocalStopScope(ctx context.Context, path, root string, req localStopSelection, visit func(localStopEnrollment, func(localStopBindingVisit) error) error) error {
 	if !localStopOperationID(req.ID) || !hexID(req.Target, 64) || !hexID(req.Selection, 64) || !localStopName.MatchString(req.Stack) {
 		return errLocalStopRoot
 	}
-	s, p, fixed, err := openLocalStopRoot(path, root)
+	s, p, _, err := openLocalStopRoot(path, root)
 	if err != nil {
 		return err
 	}
@@ -154,17 +164,17 @@ func withLocalStopBindings(ctx context.Context, path, root string, req localStop
 	if p.Target != req.Target {
 		return errLocalStopRoot
 	}
-	var keys [][32]byte
+	var e localStopEnrollment
 	for _, enrolled := range p.Stacks {
 		if enrolled.Stack == req.Stack {
-			keys = localStopScopeKeys(s, p.Target, enrolled)
+			e = enrolled
 			break
 		}
 	}
-	if len(keys) == 0 {
+	if e.Stack == "" {
 		return errLocalStopRoot
 	}
-	keys = append(keys, localStopAdmission) // scope locks first, admission last
+	keys := localStopScopeKeys(s, p.Target, e)
 	locks := make([]*stacklock.Lock, 0, len(keys))
 	defer func() { _ = release(locks) }()
 	for _, key := range keys {
@@ -174,14 +184,28 @@ func withLocalStopBindings(ctx context.Context, path, root string, req localStop
 		}
 		locks = append(locks, lock)
 	}
-	state, err := scanLocalStopBindings(s, p, root, fixed)
-	if err != nil || ctx.Err() != nil {
-		return errLocalStopRoot
-	}
 	row := localStopBinding{Version: localStopBindingVersion, ID: req.ID, Root: root, Target: req.Target,
 		Stack: s.token("stack", req.Stack), Selection: req.Selection}
 	row.Seal = localStopSeal(s, row)
-	return visit(s, state, row)
+	return visit(e, func(action localStopBindingVisit) error {
+		// Recheck the pinned root and get a fresh directory cursor on every
+		// admission visit. A replacement root never inherits the scope locks.
+		live, profile, fixed, err := openLocalStopRoot(path, root)
+		if err != nil {
+			return err
+		}
+		defer closeLocalStopRoot(live)
+		lock, err := stacklock.AcquireExistingAt(ctx, live.dir, localStopAdmission)
+		if err != nil {
+			return errLocalStopRoot
+		}
+		defer lock.Release()
+		state, err := scanLocalStopBindings(live, profile, root, fixed)
+		if err != nil || ctx.Err() != nil {
+			return errLocalStopRoot
+		}
+		return action(live, state, row)
+	})
 }
 
 func inspectLocalStopBinding(ctx context.Context, path, root string, req localStopSelection) localStopLookup {
