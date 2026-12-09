@@ -65,7 +65,7 @@ func TestByteBudgetSharedBeforeDecodeAndReset(t *testing.T) {
 				// source obtains its evidence independently of those bytes.
 				return inventory(owned(1), owned(2))(ctx, budget, limit)
 			},
-			Memory: func(ctx context.Context, budget ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+			MemoryCallLimit: 1, Memory: func(ctx context.Context, budget ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 				sampleCalls++
 				r := &countingReader{Reader: strings.NewReader(`"` + strings.Repeat("x", remaining) + `"`)}
 				var value string

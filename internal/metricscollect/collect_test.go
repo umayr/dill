@@ -98,9 +98,9 @@ func TestCollectFreshAndIndependent(t *testing.T) {
 			return BoundSources{Host: host}, ErrDaemonUnverified // Never use callbacks from failed verification.
 		}
 		s := BoundSources{
-			Host:      host,
-			Inventory: inventory(stopped, owned(1), foreign),
-			Memory: func(ctx context.Context, b ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+			Host:            host,
+			Inventory:       inventory(stopped, owned(1), foreign),
+			MemoryCallLimit: 1, Memory: func(ctx context.Context, b ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 				samples++
 				if id != owned(1) {
 					t.Errorf("sampled ineligible identity: %+v", id)
@@ -177,7 +177,7 @@ func TestInventoryProofBeforeSampling(t *testing.T) {
 					}
 					return i, nil
 				},
-				Memory: func(context.Context, ReadBudget, metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+				MemoryCallLimit: 1, Memory: func(context.Context, ReadBudget, metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 					t.Fatal("sampled without a qualified nonempty population within the cap")
 					return metricsmodel.ContainerMemoryObservation{}, nil
 				},
@@ -222,10 +222,34 @@ func TestSampleProofAndCountOnlyRefusal(t *testing.T) {
 			if tc.contradiction {
 				count = metricsmodel.UintReading{}
 			}
-			checkMeasurements(t, collect(t, collector(t, BoundSources{Host: host, Inventory: i, Memory: m})), true, count, metricsmodel.UintReading{})
-			s, err := collector(t, BoundSources{Inventory: i, Memory: m}).Collect(context.Background(), daemonID)
+			checkMeasurements(t, collect(t, collector(t, BoundSources{Host: host, Inventory: i, MemoryCallLimit: 1, Memory: m})), true, count, metricsmodel.UintReading{})
+			s, err := collector(t, BoundSources{Inventory: i, MemoryCallLimit: 1, Memory: m}).Collect(context.Background(), daemonID)
 			unavailable(t, s, err)
 		})
+	}
+}
+
+func TestUnaffordableSampleSetPreservesHostAndCount(t *testing.T) {
+	samples := 0
+	c := New(func(_ context.Context, b ReadBudget, _ string) (BoundSources, error) {
+		// Model earlier metered operations leaving room for only one sample.
+		for i := 0; i < MaxUpstreamCalls-1; i++ {
+			if err := b.Do(func(context.Context) error { return nil }); err != nil {
+				return BoundSources{}, err
+			}
+		}
+		return BoundSources{
+			Host:            host,
+			Inventory:       inventory(owned(1), owned(2)),
+			MemoryCallLimit: 1, Memory: func(context.Context, ReadBudget, metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+				samples++
+				return metricsmodel.ContainerMemoryObservation{}, nil
+			},
+		}, nil
+	})
+	checkMeasurements(t, collect(t, c), true, reading(2), metricsmodel.UintReading{})
+	if samples != 0 {
+		t.Fatalf("started %d samples for an unaffordable set", samples)
 	}
 }
 
@@ -236,8 +260,8 @@ func TestVerifiedZeroAndSamplingAtCap(t *testing.T) {
 	}
 	calls := 0
 	c := collector(t, BoundSources{
-		Inventory: inventory(ids...),
-		Memory: func(_ context.Context, _ ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+		Inventory:       inventory(ids...),
+		MemoryCallLimit: 1, Memory: func(_ context.Context, _ ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 			if id != ids[calls] {
 				t.Fatalf("unexpected sample %s", id.ID)
 			}
@@ -254,7 +278,7 @@ func TestVerifiedZeroAndSamplingAtCap(t *testing.T) {
 func TestBindingLossInvalidatesIndependentHost(t *testing.T) {
 	c := collector(t, BoundSources{
 		Host: host, Inventory: inventory(owned(1)),
-		Memory: func(context.Context, ReadBudget, metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+		MemoryCallLimit: 1, Memory: func(context.Context, ReadBudget, metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 			return metricsmodel.ContainerMemoryObservation{}, fmt.Errorf("private cause: %w", ErrDaemonUnverified)
 		},
 	})
@@ -271,7 +295,7 @@ func TestCallDeadlineWithholdsLateSourceButAllowsIndependentEvidence(t *testing.
 			<-ctx.Done()
 			return host(ctx, b) // Late success must not leak host readings.
 		},
-		Inventory: inventory(owned(1)), Memory: memory,
+		Inventory: inventory(owned(1)), MemoryCallLimit: 1, Memory: memory,
 	})
 	checkMeasurements(t, collect(t, c), false, reading(1), reading(42))
 }
