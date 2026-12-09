@@ -229,6 +229,30 @@ func TestSampleProofAndCountOnlyRefusal(t *testing.T) {
 	}
 }
 
+func TestUnaffordableSampleSetPreservesHostAndCount(t *testing.T) {
+	samples := 0
+	c := New(func(_ context.Context, b ReadBudget, _ string) (BoundSources, error) {
+		// Model earlier metered operations leaving room for only one sample.
+		for i := 0; i < MaxUpstreamCalls-1; i++ {
+			if err := b.Do(func(context.Context) error { return nil }); err != nil {
+				return BoundSources{}, err
+			}
+		}
+		return BoundSources{
+			Host:      host,
+			Inventory: inventory(owned(1), owned(2)),
+			Memory: func(context.Context, ReadBudget, metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
+				samples++
+				return metricsmodel.ContainerMemoryObservation{}, nil
+			},
+		}, nil
+	})
+	checkMeasurements(t, collect(t, c), true, reading(2), metricsmodel.UintReading{})
+	if samples != 0 {
+		t.Fatalf("started %d samples for an unaffordable set", samples)
+	}
+}
+
 func TestVerifiedZeroAndSamplingAtCap(t *testing.T) {
 	ids := make([]metricsmodel.ContainerIdentity, MaxSamples)
 	for i := range ids {

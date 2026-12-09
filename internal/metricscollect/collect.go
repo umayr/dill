@@ -229,7 +229,9 @@ func (a *acquisition) containers(sources BoundSources) metricsmodel.ContainerObs
 			return metricsmodel.ContainerObservation{}
 		}
 	}
-	if eligible > MaxSamples || missingIncarnation || sources.Memory == nil {
+	// Even a single upstream call per sample must fit; don't start a known
+	// unaffordable set and turn a usable host/count observation into a breach.
+	if eligible > MaxSamples || eligible > a.upstream.callsLeft || missingIncarnation || sources.Memory == nil {
 		return out // Count remains known; the whole set cannot be measured.
 	}
 	for i, row := range out.Candidates {
