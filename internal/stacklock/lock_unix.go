@@ -59,6 +59,23 @@ func AcquireAt(ctx context.Context, dir *os.File, key [32]byte) (*Lock, error) {
 	}, key)
 }
 
+// AcquireExistingAt takes the same lock without creating or writing its file.
+// Only use on a qualified local filesystem supporting flock on read-only fds.
+func AcquireExistingAt(ctx context.Context, dir *os.File, key [32]byte) (*Lock, error) {
+	if dir == nil {
+		return nil, errors.New("missing lock directory")
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return nil, errors.New("stack lock requires a deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return acquire(ctx, func(name string) (int, error) {
+		return unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	}, key)
+}
+
 func acquire(ctx context.Context, open func(string) (int, error), key [32]byte) (*Lock, error) {
 	name := hex.EncodeToString(key[:]) + ".lock"
 	fd, err := open(name)
