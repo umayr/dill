@@ -24,7 +24,8 @@ func runManagedOperation(ctx context.Context, args []string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if len(args) == 0 || !namedBindingIntent(args) || dec.Decode(&expected) != nil || dec.Decode(new(any)) != io.EOF || !expected.Valid() ||
-		(expected.Mode == "remove" && args[0] != "down") || (expected.Mode != "remove" && args[0] != "up") {
+		((args[0] == "start" || args[0] == "stop" || args[0] == "restart") && expected.Mode != "update") ||
+		(expected.Mode == "remove" && args[0] != "down") || (expected.Mode != "remove" && args[0] != "up" && args[0] != "start" && args[0] != "stop" && args[0] != "restart") {
 		return protocolExit{2}
 	}
 	return runOperationWithOwnership(ctx, args, &expected)
@@ -57,7 +58,11 @@ func managedReceipt(ctx context.Context, s *operationState) ([]operation.Managed
 	if err != nil || len(networks) != 1 || networks[0].Kind != "network" || networks[0].Name != stack || !networks[0].Exists || (oldNetwork != "" && oldNetwork != networks[0].ID) {
 		return nil, errNamedMismatch
 	}
-	if _, err := preflight.NetworkDigest(stack, networks[0]); err != nil {
+	if c.broker != nil {
+		if _, err := preflight.BrokerResourceDigest(c.broker.Scope().Engine, stack, networks[0]); err != nil {
+			return nil, err
+		}
+	} else if _, err := preflight.NetworkDigest(stack, networks[0]); err != nil {
 		return nil, err
 	}
 	if s.managed.Mode == "remove" {
@@ -89,10 +94,19 @@ func managedReceipt(ctx context.Context, s *operationState) ([]operation.Managed
 	}
 	rows := []operation.ManagedResource{{Kind: "network", Name: stack, ID: networks[0].ID}}
 	for service, svc := range s.config.Services {
-		name := serviceContainerName(stack, service, svc)
+		name := svc.EffectiveContainerName(stack, service)
 		live, err := c.guard.InspectConfig(ctx, name)
 		if err != nil || live == nil || !names[name] || orchestrator.CheckOwnership(name, stack, service, live) != nil || !live.NetworksKnown || len(live.Networks) != 1 || live.Networks[0] != stack {
 			return nil, errNamedMismatch
+		}
+		if c.broker != nil {
+			if err := orchestrator.CheckBrokerMounts(service, live, c.broker); err != nil {
+				return nil, err
+			}
+			review := c.broker.Review()
+			if live.SystemLabels[orchestrator.SecretEnabledLabel] != "true" || live.SystemLabels[orchestrator.BrokerHandleLabel] != review.Handle || live.SystemLabels[orchestrator.BrokerGenerationLabel] != review.Scope.Generation {
+				return nil, errNamedMismatch
+			}
 		}
 		digest := operation.ResourceDigest("createScope", live.ID)
 		if created[digest] {

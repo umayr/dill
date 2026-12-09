@@ -64,7 +64,11 @@ func DownWithConfig(ctx context.Context, engine DownEngine, stack string, cfg *C
 	if stack == "" {
 		return result, fmt.Errorf("stack name is required")
 	}
-	err := dag.DownWithHookEvents(ctx, engine, stack, progress, func(i *orchestrator.RemovalIntent) (func() error, error) {
+	order, err := dag.NewRemovalOrder(cfg, stack)
+	if err != nil {
+		return result, err
+	}
+	err = dag.DownWithHookEvents(ctx, engine, stack, order, progress, func(i *orchestrator.RemovalIntent) (func() error, error) {
 		return PrepareDownHooks(ctx, engine, i, cfg)
 	}, func(phase, name string, err error) {
 		result.Events = append(result.Events, DownEvent{Phase: phase, Name: name, Err: err})

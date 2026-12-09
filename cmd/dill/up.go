@@ -36,13 +36,19 @@ func runUp(ctx context.Context, opts commandOptions, args []string) (retErr erro
 	addActionFlags(fs, &opts)
 	addTimeoutFlag(fs, &opts)
 	fs.BoolVar(&opts.ForceRecreate, "force-recreate", opts.ForceRecreate, "force recreate containers even if nothing changed")
-	fs.BoolVar(&opts.NoPrune, "no-prune", opts.NoPrune, "retain omitted services during full-stack up")
+	fs.BoolVar(&opts.allowPrivileged, "allow-privileged", false, "authorize privileged services on an explicitly selected local rootful engine")
+	prune := fs.Bool("prune", false, "remove owned containers for omitted services during full-stack up")
+	retain := fs.Bool("no-prune", false, "retain omitted services (the default)")
 	fs.BoolVar(&opts.AlphaDisposable, "alpha-disposable", opts.AlphaDisposable, "restrict up to the isolated disposable-volume Alpha profile (implies no-prune)")
 	noDeps := fs.Bool("no-deps", false, "do not include service dependencies when selecting services")
 	pullPolicy := fs.String("pull", "", "temporarily override pull policy: always, missing, or never")
 	if err := fs.Parse(args); err != nil {
 		return usageError{err.Error()}
 	}
+	if *prune && (*retain || opts.NoPrune) {
+		return usageError{"--prune conflicts with a retain-only invocation"}
+	}
+	opts.NoPrune = !*prune
 	alphaRequested := opts.AlphaDisposable
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "alpha-disposable" {
@@ -71,7 +77,20 @@ func runUp(ctx context.Context, opts commandOptions, args []string) (retErr erro
 }
 
 func runUpConfig(ctx context.Context, opts commandOptions, cfg *config.DillConfig, names []string, noDeps bool, pullPolicy string, open func(context.Context, *config.DillConfig) (orchestrator.Engine, error)) (retErr error) {
-	if requiresSecretPreflight(opts, cfg) || opts.secretMode() {
+	// Broker evidence is supplied only by the new private qualified dispatcher;
+	// ordinary and retired invocations never obtain this in-process capability.
+	var brokerAllowed bool
+	if opts.operation != nil && opts.operation.coordination != nil && opts.operation.coordination.broker != nil {
+		c := opts.operation.coordination
+		if c.session == nil || opts.operation.named == nil || !opts.operation.named.compared {
+			return errNamedCaptureUnavailable
+		}
+		if _, _, err := c.broker.References(cfg, true); err != nil {
+			return err
+		}
+		brokerAllowed = true
+	}
+	if opts.secretMode() || (requiresSecretPreflight(opts, cfg) && !brokerAllowed) {
 		return config.ErrSecretUnavailable
 	}
 	if opts.AlphaDisposable {
@@ -86,6 +105,21 @@ func runUpConfig(ctx context.Context, opts commandOptions, cfg *config.DillConfi
 	capture, captureErr := opts.checkedCapture("up", resolveStackNameWithOptions(cfg, opts))
 	if captureErr != nil {
 		return captureErr
+	}
+	if capture != nil || opts.operation != nil {
+		for _, s := range cfg.Services {
+			if len(s.Policies) > 0 {
+				return errors.New("dependency policies require ordinary deployment")
+			}
+		}
+	}
+	if (capture != nil || opts.operation != nil) && len(cfg.Volumes) > 0 {
+		return errors.New("declared volumes require ordinary deployment")
+	}
+	for _, svc := range cfg.Services {
+		if svc.Privileged && (!opts.allowPrivileged || !opts.EngineSocketSet || capture != nil || opts.operation != nil) {
+			return orchestrator.ErrPrivilegeDenied
+		}
 	}
 	if (capture != nil || opts.operation != nil) && len(cfg.Jobs) != 0 {
 		return errors.New("jobs require ordinary deploy; checked job execution is unavailable")
@@ -114,7 +148,7 @@ func runUpConfig(ctx context.Context, opts commandOptions, cfg *config.DillConfi
 		logger.Debug("using stack name", "stack", resolveStackNameWithOptions(cfg, opts))
 		return core.Deploy(ctx, cfg, core.DeployOptions{
 			Stack: resolveStackNameWithOptions(cfg, opts), Services: names,
-			NoDeps: noDeps, NoPrune: opts.NoPrune, ForceRecreate: opts.ForceRecreate,
+			AllowPrivileged: opts.allowPrivileged, NoDeps: noDeps, NoPrune: opts.NoPrune, ForceRecreate: opts.ForceRecreate,
 			DryRun: opts.DryRun, PullPolicy: pullPolicy, Timeout: opts.Timeout,
 			Open: open, Progress: opts.progress(), PullSink: newMakePullSink(isTTY, &pullMu),
 			Planned: func(p *core.Plan) {
@@ -239,6 +273,12 @@ func runUpConfig(ctx context.Context, opts commandOptions, cfg *config.DillConfi
 	if opts.DryRun {
 		plan.Render(p, opts.output())
 		return nil
+	}
+
+	if capture == nil {
+		if err := plan.CheckPreparedImages(ctx, p, selected, engine); err != nil {
+			return err
+		}
 	}
 
 	// Remove orphaned containers first. Do not proceed with deployment if any

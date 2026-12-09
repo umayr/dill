@@ -27,6 +27,9 @@ func startCreated(ctx, cleanupBase context.Context, name, containerName, id stri
 	} else {
 		err = fmt.Errorf("start %s: %w", name, err)
 	}
+	if remove == nil { // prepared updates retain evidence; never compensate
+		return fmt.Errorf("created container retained after unsuccessful start: %w", err)
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(cleanupBase), failedStartCleanupTimeout)
 	defer cancel()
 	if cleanupErr := remove(cleanupCtx, id); cleanupErr != nil {

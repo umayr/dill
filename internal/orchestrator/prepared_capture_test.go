@@ -158,6 +158,71 @@ func TestAdapterComparedPreparedImageAtActualCreate(t *testing.T) {
 	}
 }
 
+func TestDockerSavedReplacementRetainsFailedStartWithoutCompensation(t *testing.T) {
+	for _, variant := range []string{"ordinary", "saved", "unbound", "unsupported", "invalid created ID"} {
+		t.Run(variant, func(t *testing.T) {
+			imageID := "sha256:" + strings.Repeat("a", 64)
+			createdID := strings.Repeat("b", 64)
+			var writes []string
+			engine := guardrailAdapterRaw(t, "docker", contextTransport(func(r *http.Request) (*http.Response, error) {
+				switch {
+				case strings.Contains(r.URL.Path, "/images/"):
+					return contextResponse(r, 200, `{"Id":"`+imageID+`","Config":{}}`), nil
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+					writes = append(writes, "create")
+					var request struct{ Image string }
+					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Image != imageID {
+						t.Fatalf("create did not use the immutable compared image: %q %v", request.Image, err)
+					}
+					id := createdID
+					if variant == "invalid created ID" {
+						id = "short"
+					}
+					return contextResponse(r, 201, `{"Id":"`+id+`"}`), nil
+				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/"+createdID+"/start"):
+					writes = append(writes, "start")
+					return contextResponse(r, 500, `{"message":"start result unavailable"}`), nil
+				case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, "/containers/"+createdID):
+					writes = append(writes, "delete")
+					return contextResponse(r, 204, ""), nil
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					return contextResponse(r, 500, `{}`), nil
+				}
+			}))
+			svc := volumeOnlyConfig().Services["app"]
+			svc.Volumes = nil
+			if variant != "unsupported" {
+				if err := engine.(DisposableVolumeEnforcer).EnforceDisposableVolumes(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if variant != "unsupported" && variant != "unbound" {
+				if err := engine.(PreparedImageEnforcer).EnforcePreparedImages(map[string]PreparedImage{"app": {Reference: svc.Image, ID: imageID}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx := context.Background()
+			if variant != "ordinary" {
+				ctx = WithSavedReplacementStart(ctx)
+			}
+			id, err := engine.StartService(ctx, "app", svc, "stack")
+			wantCalls, wantID := "", ""
+			switch variant {
+			case "ordinary":
+				wantCalls = "create,start,delete"
+			case "saved":
+				wantCalls, wantID = "create,start", createdID
+			case "invalid created ID":
+				wantCalls = "create"
+			}
+			if err == nil || strings.Join(writes, ",") != wantCalls || id != wantID {
+				t.Fatalf("wrong failed-start outcome: id=%q calls=%v error=%v", id, writes, err)
+			}
+		})
+	}
+}
+
 type preparedForwardEngine struct {
 	Engine
 	calls int

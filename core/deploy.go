@@ -30,6 +30,7 @@ var ErrSecretDeployUnsupported = errors.New("file-secret deployment is unsupport
 // Open returns an engine owned by Deploy, which closes it. Callbacks must be safe
 // for concurrent invocation; a nil PullSink discards pull progress.
 type DeployOptions struct {
+	AllowPrivileged                        bool
 	Stack                                  string
 	Services                               []string
 	NoDeps, NoPrune, ForceRecreate, DryRun bool
@@ -105,6 +106,9 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 		}
 		if !o.NoDeps {
 			for _, dep := range s.DependsOn {
+				if cfg.Services[dep] == nil && s.Policies[dep].Optional {
+					continue
+				}
 				if err := add(dep); err != nil {
 					return err
 				}
@@ -125,6 +129,9 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	}
 	if o.NoDeps && len(o.Services) > 0 {
 		for n, s := range selected {
+			if len(s.Policies) > 0 {
+				return fmt.Errorf("service %q: --no-deps cannot override dependency policies", n)
+			}
 			cp := *s
 			cp.DependsOn = nil
 			selected[n] = &cp
@@ -158,6 +165,19 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 		return errors.New("initialising engine: nil engine")
 	}
 	defer engine.Close()
+	for _, svc := range selected {
+		if svc.Privileged {
+			if !o.AllowPrivileged {
+				return orchestrator.ErrPrivilegeDenied
+			}
+			var err error
+			ctx, err = orchestrator.AuthorizePrivileged(ctx, engine)
+			if err != nil {
+				return err
+			}
+			break
+		}
+	}
 	sink := dag.MakePullSink(func(n string) dag.PullSink {
 		if o.PullSink != nil {
 			if s := o.PullSink(n); s != nil {
@@ -223,7 +243,19 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			}
 		}
 	}
-	filtered := &plan.Plan{Changes: make([]plan.Change, 0, len(p.Changes))}
+	chosen := map[string]bool{}
+	for n := range selected {
+		chosen[n] = true
+	}
+	for i, ch := range p.Changes {
+		if chosen[ch.Service] && o.ForceRecreate && ch.Kind == plan.KindNoop {
+			p.Changes[i].Kind = plan.KindRecreate
+		}
+	}
+	if err := plan.PropagateReplacements(p, cfg.Services, chosen); err != nil {
+		return err
+	}
+	filtered := &plan.Plan{Volumes: p.Volumes, Changes: make([]plan.Change, 0, len(p.Changes))}
 	for _, ch := range p.Changes {
 		if ch.Kind == plan.KindRemove {
 			if len(o.Services) == 0 && !o.NoPrune {
@@ -232,9 +264,6 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 			continue
 		}
 		if _, ok := selected[ch.Service]; ok {
-			if o.ForceRecreate && ch.Kind == plan.KindNoop {
-				ch.Kind = plan.KindRecreate
-			}
 			filtered.Changes = append(filtered.Changes, ch)
 		}
 	}
@@ -245,6 +274,14 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	if o.DryRun {
 		return nil
 	}
+	if err := plan.CheckPreparedImages(ctx, filtered, selected, engine); err != nil {
+		return err
+	}
+	detach, owners, err := prepareNamespaceReplacement(ctx, engine, o.Stack, &copyCfg, filtered, sink)
+	if err != nil {
+		return err
+	}
+	graph.PinNamespaceOwners(owners)
 	var errs []error
 	for _, r := range intent.Resources {
 		if o.Progress != nil {
@@ -260,6 +297,8 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	actions := make(map[string]dag.Action, len(selected))
 	for _, ch := range filtered.Changes {
 		switch ch.Kind {
+		case plan.KindRestart:
+			actions[ch.Service] = dag.ActionRestart
 		case plan.KindCreate:
 			actions[ch.Service] = dag.ActionCreate
 		case plan.KindRecreate:
@@ -267,6 +306,12 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 		case plan.KindNoop:
 			actions[ch.Service] = dag.ActionNoop
 		}
+	}
+	for _, r := range detach.Resources {
+		if err := detach.Remove(ctx, engine, r); err != nil {
+			return fmt.Errorf("namespace detach incomplete; inspect retained services: %w", err)
+		}
+		actions[r.Service] = dag.ActionCreate
 	}
 	before := jobRun{cfg: cfg, engine: engine, stack: o.Stack}
 	var post []string
@@ -277,13 +322,13 @@ func Deploy(ctx context.Context, cfg *Config, o DeployOptions) error {
 	sort.Strings(ordered)
 	for _, n := range ordered {
 		a := actions[n]
-		if a == dag.ActionNoop {
+		if a == dag.ActionNoop || a == dag.ActionRestart {
 			continue
 		}
 		post = append(post, config.MatchedJobs(selected[n].Hooks, "afterUp", hookChange(a))...)
 	}
 	graph.BeforeAction(func(c context.Context, n string, a dag.Action) error {
-		if a == dag.ActionNoop {
+		if a == dag.ActionNoop || a == dag.ActionRestart {
 			return nil
 		}
 		return before.run(c, config.MatchedJobs(selected[n].Hooks, "beforeUp", hookChange(a)))

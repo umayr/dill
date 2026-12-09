@@ -127,10 +127,7 @@ func (r *jobRun) execute(ctx context.Context, n string, j *config.Job) error {
 		if s == nil {
 			return fmt.Errorf("unknown job dependency %q", d)
 		}
-		name := s.ContainerName
-		if name == "" {
-			name = r.stack + "_" + d
-		}
+		name := s.EffectiveContainerName(r.stack, d)
 		live, err := r.engine.InspectConfig(ctx, name)
 		if err != nil {
 			return err

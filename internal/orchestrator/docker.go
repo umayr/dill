@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker/pkg/stdcopy"
 	"github.com/docker/go-connections/nat"
 	"github.com/umayr/dill/internal/config"
+	"github.com/umayr/dill/internal/coordination"
 	"github.com/umayr/dill/internal/log"
 	"github.com/umayr/dill/internal/secretfile"
 )
@@ -31,16 +32,25 @@ import (
 type DockerEngine struct {
 	cli            *client.Client
 	disposable     bool
+	broker         bool
+	brokerEndpoint string
+	brokerTarget   *coordination.Target
 	preparedImages preparedImageConstraint
 }
 
 func (d *DockerEngine) EngineName() string { return "docker" }
 
 // EnforceDisposableVolumes is configured before concurrent deployment begins.
-func (d *DockerEngine) EnforceDisposableVolumes() error { d.disposable = true; return nil }
+func (d *DockerEngine) EnforceDisposableVolumes() error {
+	if d.broker {
+		return ErrDisposableUnsupported
+	}
+	d.disposable = true
+	return nil
+}
 
 func (d *DockerEngine) EnforcePreparedImages(images map[string]PreparedImage) error {
-	if !d.disposable {
+	if !d.disposable && !d.broker {
 		return ErrDisposableUnavailable
 	}
 	return d.preparedImages.install(images)
@@ -80,6 +90,10 @@ func NewDockerEngineWithClient(endpoint string, httpClient *http.Client) (*Docke
 }
 
 func (d *DockerEngine) PullImage(ctx context.Context, img string, w io.Writer) error {
+	if err := pullSlots.Acquire(ctx, 1); err != nil {
+		return err
+	}
+	defer pullSlots.Release(1)
 	if d.disposable {
 		return ErrDisposableUnsupported
 	}
@@ -228,12 +242,22 @@ func (d *DockerEngine) StartServiceChecked(ctx context.Context, name string, svc
 }
 
 func (d *DockerEngine) startService(ctx context.Context, name string, svc *config.Service, stackName string, secrets []config.ResolvedSecret, target string) (string, error) {
+	if svc.Privileged && !privilegeAuthorized(ctx, d) {
+		return "", ErrPrivilegeDenied
+	}
 	image, constrained, err := d.preparedImages.resolve(name, svc.Image)
-	if err != nil || (constrained && !d.disposable) {
+	retainOnFailure, _ := ctx.Value(savedReplacementStartKey{}).(bool)
+	if err != nil || (constrained && !d.disposable && !d.broker) || (retainOnFailure && (!constrained || !d.disposable || d.broker)) {
 		return "", ErrDisposableUnavailable
 	}
-	if d.disposable {
-		if err := ValidateDisposableConfig(&config.DillConfig{Services: map[string]*config.Service{name: svc}}); err != nil {
+	if d.disposable || d.broker {
+		var profileErr error
+		if d.broker {
+			profileErr = validateBrokerService(svc)
+		} else {
+			profileErr = ValidateDisposableConfig(&config.DillConfig{Services: map[string]*config.Service{name: svc}})
+		}
+		if err := profileErr; err != nil {
 			return "", err
 		}
 		id, volumes, err := d.DisposableImage(ctx, image)
@@ -262,7 +286,7 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	if err != nil {
 		return "", fmt.Errorf("service %s: %w", name, err)
 	}
-	volumes, err := config.NormalizeVolumes(svc.Volumes, svc.BaseDir)
+	volumes, err := svc.NormalizedVolumes()
 	if err != nil {
 		return "", fmt.Errorf("service %s: %w", name, err)
 	}
@@ -294,7 +318,11 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 		source := v.Source
 		if v.Type == "volume" {
 			source = v.EngineName(stackName)
-			if !v.External && source != "" {
+			if v.Declaration != nil {
+				if _, err := declared(ctx, d, source, stackName, *v.Declaration, true); err != nil {
+					return "", err
+				}
+			} else if !v.External && source != "" {
 				if err := d.EnsureVolume(ctx, source, stackName); err != nil {
 					return "", fmt.Errorf("service %s: %w", name, err)
 				}
@@ -342,20 +370,19 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	if len(secrets) > 0 {
 		labels[SecretEnabledLabel] = "true"
 	}
+	applyBrokerLabels(ctx, labels)
 	for k, v := range svc.Labels {
 		labels[k] = v
 	}
 
-	containerName := svc.ContainerName
-	if containerName == "" {
-		containerName = stackName + "_" + name
-	}
+	containerName := svc.EffectiveContainerName(stackName, name)
 
 	containerCfg := &container.Config{
 		Image:        image,
 		Env:          env,
 		Labels:       labels,
 		ExposedPorts: exposedPorts,
+		Entrypoint:   strslice.StrSlice(svc.Entrypoint),
 		Cmd:          strslice.StrSlice(svc.Command),
 	}
 	if svc.User != "" {
@@ -379,13 +406,19 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	}
 
 	hostCfg := &container.HostConfig{
+		Privileged:    svc.Privileged,
 		PortBindings:  portBindings,
 		Mounts:        mounts,
 		RestartPolicy: container.RestartPolicy{Name: container.RestartPolicyMode(svc.Restart)},
 		CapAdd:        strslice.StrSlice(svc.CapAdd),
 		Resources:     hostResources,
 	}
-	if svc.NetworkMode != "" {
+	if svc.NetworkOwner != "" {
+		if svc.NamespaceID == "" {
+			return "", fmt.Errorf("network namespace owner ID required")
+		}
+		hostCfg.NetworkMode = container.NetworkMode("container:" + svc.NamespaceID)
+	} else if svc.NetworkMode != "" {
 		hostCfg.NetworkMode = container.NetworkMode(svc.NetworkMode)
 	}
 	if svc.Init != nil {
@@ -395,7 +428,7 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	// Attach to the per-stack user-defined network (enables DNS by service name).
 	// Skip if the service uses a special network mode (host, container:X, etc.).
 	var netCfg *network.NetworkingConfig
-	if svc.NetworkMode == "" {
+	if svc.NetworkMode == "" && svc.NetworkOwner == "" {
 		netCfg = &network.NetworkingConfig{
 			EndpointsConfig: map[string]*network.EndpointSettings{
 				stackName: {Aliases: []string{name}},
@@ -407,11 +440,23 @@ func (d *DockerEngine) startService(ctx context.Context, name string, svc *confi
 	if err != nil {
 		return "", fmt.Errorf("create %s: outcome may be unknown; container %q may be retained: %w", name, containerName, err)
 	}
+	// A prepared replacement must stop on the first uncertain response.
+	// In particular, do not delete its new container to compensate for start.
+	removeFailed := func(cleanupCtx context.Context, id string) error {
+		return d.cli.ContainerRemove(cleanupCtx, id, container.RemoveOptions{Force: true})
+	}
+	if retainOnFailure {
+		if _, valid := checkedPreparedID(resp.ID); !valid || len(resp.ID) != 64 {
+			return "", fmt.Errorf("create %s did not return an immutable container ID; result may be retained", name)
+		}
+		removeFailed = nil
+	}
 	if err := startCreated(ctx, ctx, name, containerName, resp.ID, func() error {
 		return d.cli.ContainerStart(ctx, resp.ID, container.StartOptions{})
-	}, func(cleanupCtx context.Context, id string) error {
-		return d.cli.ContainerRemove(cleanupCtx, id, container.RemoveOptions{Force: true})
-	}); err != nil {
+	}, removeFailed); err != nil {
+		if retainOnFailure {
+			return resp.ID, err
+		}
 		return "", err
 	}
 	logger.Debug("container started", "service", name, "id", resp.ID[:12])
@@ -445,7 +490,7 @@ func (d *DockerEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 	if !info.State.Running {
 		// Crash-loop detection: exited non-zero and already restarted at least once.
 		if info.State.ExitCode != 0 && info.RestartCount > 0 {
-			return false, fmt.Errorf("container %s is crash-looping (exit %d, %d restart(s))",
+			return false, fmt.Errorf("%w: container %s is crash-looping (exit %d, %d restart(s))", ErrConditionFailed,
 				name, info.State.ExitCode, info.RestartCount)
 		}
 		return false, nil
@@ -455,7 +500,7 @@ func (d *DockerEngine) IsReady(ctx context.Context, name string, hasHealthCheck 
 			return false, nil
 		}
 		if info.State.Health.Status == "unhealthy" {
-			return false, fmt.Errorf("container %s is unhealthy", name)
+			return false, fmt.Errorf("%w: container %s is unhealthy", ErrConditionFailed, name)
 		}
 		return info.State.Health.Status == "healthy", nil
 	}
@@ -586,7 +631,7 @@ func (d *DockerEngine) InspectConfig(ctx context.Context, name string) (*LiveCon
 	userLabels := make(map[string]string)
 	systemLabels := make(map[string]string)
 	for k, v := range info.Config.Labels {
-		if strings.HasPrefix(k, "dill.") {
+		if strings.HasPrefix(k, config.SystemLabelPrefix) {
 			systemLabels[k] = v
 		} else {
 			userLabels[k] = v
@@ -633,6 +678,7 @@ func (d *DockerEngine) InspectConfig(ctx context.Context, name string) (*LiveCon
 		Networks:      networks,
 		User:          info.Config.User,
 		HealthTest:    healthTest,
+		Entrypoint:    []string(info.Config.Entrypoint),
 		Command:       []string(info.Config.Cmd),
 		CapAdd:        []string(info.HostConfig.CapAdd),
 		Init:          init,
@@ -771,12 +817,12 @@ func (d *DockerEngine) RemoveImage(ctx context.Context, image string, force bool
 // EnsureVolume creates a stack-owned volume with dill labels if it does not
 // exist. Existing volumes (including Compose-created ones) are left untouched.
 func (d *DockerEngine) EnsureVolume(ctx context.Context, name, stackName string) error {
-	if d.disposable && (stackName == "" || name == "") {
+	if (d.disposable || d.broker) && (stackName == "" || name == "") {
 		return ErrDisposableOwnership
 	}
 	live, err := d.cli.VolumeInspect(ctx, name)
 	if err == nil {
-		if d.disposable {
+		if d.disposable || d.broker {
 			if live.Name != name {
 				return ErrDisposableUnavailable
 			}
@@ -785,7 +831,7 @@ func (d *DockerEngine) EnsureVolume(ctx context.Context, name, stackName string)
 		return nil
 	}
 	if !client.IsErrNotFound(err) {
-		if d.disposable {
+		if d.disposable || d.broker {
 			return ErrDisposableUnavailable
 		}
 		return err
@@ -798,12 +844,12 @@ func (d *DockerEngine) EnsureVolume(ctx context.Context, name, stackName string)
 		},
 	})
 	if err != nil {
-		if d.disposable {
+		if d.disposable || d.broker {
 			return ErrDisposableUnavailable
 		}
 		return fmt.Errorf("creating volume %s: %w", name, err)
 	}
-	if d.disposable {
+	if d.disposable || d.broker {
 		if live.Name != name {
 			return ErrDisposableUnavailable
 		}

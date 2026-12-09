@@ -81,6 +81,12 @@ jobs:
           go-version-file: go.mod
       - name: Provision protected synthetic secret fixtures
         run: sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /srv/dill-secretfile-tests
+      - name: Verify recovery from snapshot filesystem exhaustion
+        run: |
+          mount=$(mktemp -d)
+          sudo mount -t tmpfs -o "size=2m,mode=0700,uid=$(id -u),gid=$(id -g)" tmpfs "$mount"
+          trap 'sudo umount "$mount" && rmdir "$mount"' EXIT
+          DILL_TEST_SMALL_TMPFS="$mount" go test ./internal/projectsnapshot -run '^TestSmallFilesystemAdmissionRecovers$' -count=1 -v
       - run: make test
         env:
           DILL_TEST_SECRET_DIR: /srv/dill-secretfile-tests
@@ -154,9 +160,41 @@ jobs:
           "$RUNNER_TEMP/pkl" --version
       - name: Verify Docker
         run: docker version
+      - name: Qualify local privileged approval on rootful Docker
+        run: make build && bash scripts/qualify-privileged.sh docker
+      - name: Verify journal recovery after process death following an engine mutation
+        env:
+          DILL_TEST_DISPOSABLE_CRASH: "1"
+        run: go test -tags containers_image_openpgp,exclude_graphdriver_devicemapper,exclude_graphdriver_btrfs ./internal/agentcmd -run '^TestCrashAfterDockerEffect$' -count=1 -v
+      - name: Verify locked preview and saved replacement on disposable native Docker
+        env:
+          DILL_TEST_PREPARED_EVIDENCE: "1"
+        run: go test -tags containers_image_openpgp,exclude_graphdriver_devicemapper,exclude_graphdriver_btrfs ./cmd/dill -run '^TestNativeDockerLockedPreparedCaptureIntegration$' -count=1 -v
+      - name: Verify combined prepared HTTPS and exact-request restart recovery
+        env:
+          DILL_TEST_PREPARED_HTTPS: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/qualify-prepared-https.py "$PWD/bin/dill" "$(command -v pkl)" 2>&1 | tee "$RUNNER_TEMP/dill-prepared-https.log"
+      - name: Preserve prepared HTTPS qualification log
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-https-qualification
+          path: ${{ runner.temp }}/dill-prepared-https.log
+          if-no-files-found: ignore
+      - name: Qualify image lock across tag movement on a disposable engine
+        env:
+          IMAGE_LOCK_PILOT_DISPOSABLE_DOCKER: "yes"
+        run: make build && bash scripts/image-lock-pilot.sh
+      - name: Verify explicit private digest preparation
+        env:
+          DILL_TEST_PRIVATE_PULL: "yes"
+        run: make build && bash scripts/qualify-private-pull.sh docker
       - name: Run integration tests
         env:
           DILL_TEST_ENGINE: docker
+          DOCKER_HOST: unix:///var/run/docker.sock
           DILL_TEST_TIMEOUT: 2m
         run: make integration-test
       - name: Exercise operation envelope, qualified coordination, named preflight, recovery and no-prune
@@ -202,6 +240,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y podman
           podman version
+      - name: Qualify local privileged approval on rootful Podman
+        run: make build && bash scripts/qualify-privileged.sh podman
       - name: Start Podman API socket
         run: |
           rm -f /tmp/dill-podman.sock
@@ -212,6 +252,10 @@ jobs:
           done
           echo "Podman socket did not appear" >&2
           exit 1
+      - name: Verify explicit private digest preparation
+        env:
+          DILL_TEST_PRIVATE_PULL: "yes"
+        run: make build && bash scripts/qualify-private-pull.sh podman
       - name: Run integration tests
         env:
           DILL_TEST_ENGINE: podman

@@ -24,7 +24,7 @@ func (g *Graph) RunCaptured(ctx context.Context, engine orchestrator.Engine, sta
 	checkedActions := make(map[string]Action, len(actions))
 	for name, id := range capturedIDs {
 		action, ok := actions[name]
-		if !ok || action < ActionCreate || action > ActionStart || ((action == ActionCreate) != (id == "")) {
+		if !ok || action == ActionRestart || action < ActionCreate || action > ActionStart || ((action == ActionCreate) != (id == "")) {
 			return ErrCapturedSelectionChanged
 		}
 		ids[name] = id
@@ -41,10 +41,7 @@ func (g *Graph) validateCapturedIDs(ctx context.Context, engine orchestrator.Eng
 		if !ok {
 			return ErrCapturedSelectionChanged
 		}
-		name := n.svc.ContainerName
-		if name == "" {
-			name = stack + "_" + n.name
-		}
+		name := n.svc.EffectiveContainerName(stack, n.name)
 		live, err := engine.InspectConfig(ctx, name)
 		if expected == "" {
 			if !errors.Is(err, orchestrator.ErrNotFound) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,7 @@ const (
 	KindRecreate                   // container exists but config differs
 	KindRemove                     // container exists but not in desired config
 	KindNoop                       // container exists and config matches
+	KindRestart                    // restart same owned container after dependency replacement
 )
 
 func (k ChangeKind) MarshalJSON() ([]byte, error) {
@@ -29,6 +31,8 @@ func (k ChangeKind) MarshalJSON() ([]byte, error) {
 		return []byte(`"create"`), nil
 	case KindRecreate:
 		return []byte(`"recreate"`), nil
+	case KindRestart:
+		return []byte(`"restart"`), nil
 	case KindRemove:
 		return []byte(`"remove"`), nil
 	default:
@@ -80,9 +84,14 @@ func (p *Plan) PopulateHooks(cfg *config.DillConfig) {
 	}
 }
 
+type VolumeAction struct {
+	Name   string `json:"name"`
+	Action string `json:"action"`
+}
 type Plan struct {
-	Hooks   []HookStep `json:"hooks,omitempty"`
-	Changes []Change   `json:"changes"`
+	Volumes []VolumeAction `json:"volumes,omitempty"`
+	Hooks   []HookStep     `json:"hooks,omitempty"`
+	Changes []Change       `json:"changes"`
 }
 
 // Source is the read-only engine capability required for planning.
@@ -96,7 +105,48 @@ func Compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackNa
 	if config.RejectUncheckedSecretDelivery(cfg) != nil {
 		return nil, config.ErrSecretUnavailable
 	}
-	return compute(ctx, cfg, engine, stackName, nil, nil, "")
+	p, err := compute(ctx, cfg, engine, stackName, nil, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	claims := map[string]string{}
+	seen := map[string]bool{}
+	for _, svc := range cfg.Services {
+		mounts, err := svc.NormalizedVolumes()
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range mounts {
+			if m.Type != "volume" {
+				continue
+			}
+			n := m.EngineName(stackName)
+			if n == "" {
+				continue
+			}
+			if prior, ok := claims[n]; ok && prior != m.Source && len(cfg.Volumes) > 0 {
+				return nil, fmt.Errorf("ambiguous volume identity %q", n)
+			}
+			claims[n] = m.Source
+			if m.Declaration == nil || seen[n] {
+				continue
+			}
+			seen[n] = true
+			v, ok := engine.(interface {
+				PlanVolume(context.Context, string, string, config.VolumeDeclaration) (string, error)
+			})
+			if !ok {
+				return nil, fmt.Errorf("cannot verify declared volumes")
+			}
+			a, err := v.PlanVolume(ctx, n, stackName, *m.Declaration)
+			if err != nil {
+				return nil, err
+			}
+			p.Volumes = append(p.Volumes, VolumeAction{n, a})
+		}
+	}
+	sort.Slice(p.Volumes, func(i, j int) bool { return p.Volumes[i].Name < p.Volumes[j].Name })
+	return p, nil
 }
 
 // ComputeChecked consumes opaque point-in-time evidence and only inspects the
@@ -110,6 +160,11 @@ func ComputeChecked(ctx context.Context, cfg *config.DillConfig, engine orchestr
 	endpoint, ok := engine.(interface{ CLIEndpoint() string })
 	if req.Config != cfg || stackName != req.Stack || cfg == nil || cfg.Engine != req.Engine || !ok || endpoint.CLIEndpoint() != "unix://"+req.Socket {
 		return nil, config.ErrSecretUnavailable
+	}
+	for _, s := range cfg.Services {
+		if s == nil || len(s.Policies) != 0 {
+			return nil, config.ErrSecretUnavailable
+		}
 	}
 	mounts, err := result.Mounts(req)
 	if err != nil {
@@ -141,28 +196,20 @@ func ComputeChecked(ctx context.Context, cfg *config.DillConfig, engine orchestr
 }
 
 func compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackName string, selected map[string]bool, mounts map[string][]config.ResolvedSecret, target string) (*Plan, error) {
-	// Build desired map: serviceName → containerName.
-	type desired struct {
-		svc           *config.Service
-		containerName string
-	}
-	desiredMap := make(map[string]desired, len(cfg.Services))
-	for name, svc := range cfg.Services {
-		cn := svc.ContainerName
-		if cn == "" {
-			cn = stackName + "_" + name
-		}
-		desiredMap[name] = desired{svc: svc, containerName: cn}
-	}
-
+	return computeMode(ctx, cfg, engine, stackName, selected, mounts, target, false)
+}
+func computeMode(ctx context.Context, cfg *config.DillConfig, engine Source, stackName string, selected map[string]bool, mounts map[string][]config.ResolvedSecret, target string, broker bool) (*Plan, error) {
 	var changes []Change
-
-	// For each desired service, compare against live state.
-	for name, d := range desiredMap {
+	stoppedOwners := map[string]bool{}
+	desiredContainers := make(map[string]bool, len(cfg.Services))
+	for name, svc := range cfg.Services {
+		cn := svc.EffectiveContainerName(stackName, name)
+		// Even an unselected service is never an orphan.
+		desiredContainers[cn] = true
 		if selected != nil && !selected[name] {
 			continue
 		}
-		live, err := engine.InspectConfig(ctx, d.containerName)
+		live, err := engine.InspectConfig(ctx, cn)
 		if err != nil {
 			if isNotFound(err) {
 				changes = append(changes, Change{Service: name, Kind: KindCreate, Diffs: []FieldDiff{}})
@@ -171,19 +218,65 @@ func compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackNa
 			return nil, fmt.Errorf("inspect %s: %w", name, err)
 		}
 
-		if err := orchestrator.CheckOwnership(d.containerName, stackName, name, live); err != nil {
+		if err := orchestrator.CheckOwnership(cn, stackName, name, live); err != nil {
 			return nil, err
 		}
 
-		if _, marked := live.SystemLabels[orchestrator.SecretEnabledLabel]; marked && len(d.svc.Secrets) == 0 {
+		if _, marked := live.SystemLabels[orchestrator.SecretEnabledLabel]; marked && len(svc.Secrets) == 0 && !broker {
 			return nil, config.ErrSecretUnavailable
 		}
-		localImageID, err := engine.LocalImageID(ctx, d.svc.Image)
+		localImageID, err := engine.LocalImageID(ctx, svc.Image)
 		if err != nil {
 			return nil, fmt.Errorf("resolving local image for %s: %w", name, err)
 		}
 
-		diffs, err := diffConfigsChecked(name, d.svc, live, localImageID, stackName, target, mounts[name])
+		if owner := svc.NetworkOwner; owner != "" {
+			if selected != nil || broker {
+				return nil, fmt.Errorf("network sharing requires ordinary deployment")
+			}
+			other := cfg.Services[owner]
+			if other == nil {
+				return nil, fmt.Errorf("absent network owner")
+			}
+			ownerName := other.EffectiveContainerName(stackName, owner)
+			parent, err := engine.InspectConfig(ctx, ownerName)
+			cp := *svc
+			if err != nil {
+				if !isNotFound(err) {
+					return nil, err
+				}
+			} else {
+				if err := orchestrator.CheckOwnership(ownerName, stackName, owner, parent); err != nil {
+					return nil, err
+				}
+				if parent.ID == "" {
+					return nil, fmt.Errorf("network owner ID unknown")
+				}
+				statusSource, ok := engine.(interface {
+					ServiceStatus(context.Context, string) (*orchestrator.ContainerStatus, error)
+				})
+				if !ok {
+					return nil, fmt.Errorf("network owner state cannot be verified")
+				}
+				st, err := statusSource.ServiceStatus(ctx, parent.ID)
+				if err != nil {
+					return nil, err
+				}
+				if st == nil {
+					return nil, fmt.Errorf("network owner state unknown")
+				}
+				switch st.State {
+				case "running":
+				case "exited", "stopped", "configured", "created":
+					stoppedOwners[owner] = true
+				default:
+					return nil, fmt.Errorf("network owner %q is not available for reconciliation", owner)
+				}
+				cp.NamespaceID = parent.ID
+			}
+			svc = &cp
+		}
+		diffs, err := diffConfigsChecked(name, svc, live, localImageID, stackName, target, mounts[name])
 		if err != nil {
 			return nil, fmt.Errorf("diff %s: %w", name, err)
 		}
@@ -201,45 +294,18 @@ func compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackNa
 		}
 	}
 
-	// Find containers in the live stack that are not in the desired config.
-	liveNames, err := engine.ListStack(ctx, stackName)
-	if err != nil {
-		return nil, fmt.Errorf("list stack: %w", err)
-	}
-
-	// Build set of desired container names for O(1) lookup.
-	desiredContainers := make(map[string]string, len(desiredMap)) // containerName → serviceName
-	for svcName, d := range desiredMap {
-		desiredContainers[d.containerName] = svcName
-	}
-
-	for _, cn := range liveNames {
-		if _, ok := desiredContainers[cn]; !ok {
-			live, err := engine.InspectConfig(ctx, cn)
-			if err != nil {
-				if errors.Is(err, context.Canceled) {
-					return nil, context.Canceled
-				}
-				if errors.Is(err, context.DeadlineExceeded) {
-					return nil, context.DeadlineExceeded
-				}
-				if errors.Is(err, orchestrator.ErrNotFound) {
-					return nil, fmt.Errorf("stack container inspection: %w", orchestrator.ErrNotFound)
-				}
-				if errors.Is(err, fs.ErrPermission) {
-					return nil, fmt.Errorf("stack container inspection: %w", fs.ErrPermission)
-				}
-				return nil, errors.New("stack container inspection unavailable")
-			}
-			if live == nil {
-				return nil, errors.New("stack container inspection unavailable")
-			}
-			if _, marked := live.SystemLabels[orchestrator.SecretEnabledLabel]; marked {
-				return nil, config.ErrSecretUnavailable
-			}
-			changes = append(changes, Change{Service: cn, Kind: KindRemove, Diffs: []FieldDiff{}})
+	for i, c := range changes {
+		if stoppedOwners[c.Service] && c.Kind == KindNoop {
+			changes[i].Kind = KindRecreate
+			changes[i].Diffs = append(changes[i].Diffs, FieldDiff{Field: "networkOwnerState", Before: "stopped", After: "replace before reattaching consumers"})
 		}
 	}
+
+	orphans, err := orphanChanges(ctx, engine, stackName, desiredContainers)
+	if err != nil {
+		return nil, err
+	}
+	changes = append(changes, orphans...)
 
 	// Sort for deterministic output.
 	sort.Slice(changes, func(i, j int) bool {
@@ -249,6 +315,49 @@ func compute(ctx context.Context, cfg *config.DillConfig, engine Source, stackNa
 	p := &Plan{Changes: changes}
 	p.PopulateHooks(cfg)
 	return p, nil
+}
+
+func orphanChanges(ctx context.Context, engine Source, stackName string, desiredContainers map[string]bool) ([]Change, error) {
+	liveNames, err := engine.ListStack(ctx, stackName)
+	if err != nil {
+		return nil, fmt.Errorf("list stack: %w", err)
+	}
+	var changes []Change
+	for _, cn := range liveNames {
+		if desiredContainers[cn] {
+			continue
+		}
+		live, err := engine.InspectConfig(ctx, cn)
+		if err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil, context.Canceled
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, context.DeadlineExceeded
+			}
+			if errors.Is(err, orchestrator.ErrNotFound) {
+				return nil, fmt.Errorf("stack container inspection: %w", orchestrator.ErrNotFound)
+			}
+			if errors.Is(err, fs.ErrPermission) {
+				return nil, fmt.Errorf("stack container inspection: %w", fs.ErrPermission)
+			}
+			return nil, errors.New("stack container inspection unavailable")
+		}
+		if live == nil {
+			return nil, errors.New("stack container inspection unavailable")
+		}
+		if _, marked := live.SystemLabels[orchestrator.SecretEnabledLabel]; marked {
+			return nil, config.ErrSecretUnavailable
+		}
+		// ListStack and InspectConfig are separate observations. Never propose
+		// removal if the name now refers to a foreign container.
+		if orchestrator.CheckOwnership(cn, stackName, live.SystemLabels["dill.service"], live) != nil {
+			return nil, fmt.Errorf("stack container inspection: %w", orchestrator.ErrOwnershipConflict)
+		}
+		changes = append(changes, Change{Service: cn, Kind: KindRemove, Diffs: []FieldDiff{}})
+	}
+
+	return changes, nil
 }
 
 func isNotFound(err error) bool {
@@ -318,7 +427,7 @@ func diffConfigsChecked(name string, svc *config.Service, live *orchestrator.Liv
 	diffs = append(diffs, diffPorts(desiredPorts, live.Ports)...)
 
 	// volumes
-	desiredVols, err := config.NormalizeVolumes(svc.Volumes, svc.BaseDir)
+	desiredVols, err := svc.NormalizedVolumes()
 	if err != nil {
 		return nil, fmt.Errorf("normalizing volumes: %w", err)
 	}
@@ -360,7 +469,11 @@ func diffConfigsChecked(name string, svc *config.Service, live *orchestrator.Liv
 	// networkMode — treat "", "bridge", "default" as equivalent.
 	// Docker sets NetworkMode="bridge" on containers attached to a user-defined
 	// network even when the user didn't specify a mode.
-	if normalizeNetworkMode(svc.NetworkMode) != normalizeNetworkMode(live.NetworkMode) {
+	if svc.NetworkOwner != "" {
+		if svc.NamespaceID == "" || live.NetworkMode != "container:"+svc.NamespaceID {
+			diffs = append(diffs, FieldDiff{Field: "networkOwner", Before: live.NetworkMode, After: svc.NetworkOwner})
+		}
+	} else if normalizeNetworkMode(svc.NetworkMode) != normalizeNetworkMode(live.NetworkMode) {
 		diffs = append(diffs, FieldDiff{Field: "networkMode", Before: live.NetworkMode, After: svc.NetworkMode})
 	}
 
@@ -384,6 +497,9 @@ func diffConfigsChecked(name string, svc *config.Service, live *orchestrator.Liv
 	}
 
 	// command — only diff when desired config specifies one; empty means "use image default"
+	if len(svc.Entrypoint) > 0 && !slices.Equal(svc.Entrypoint, live.Entrypoint) {
+		diffs = append(diffs, FieldDiff{Field: "entrypoint", Before: fmt.Sprintf("%q", live.Entrypoint), After: fmt.Sprintf("%q", svc.Entrypoint)})
+	}
 	if len(svc.Command) > 0 {
 		wantCmd := strings.Join(svc.Command, " ")
 		gotCmd := strings.Join(live.Command, " ")
@@ -402,6 +518,9 @@ func diffConfigsChecked(name string, svc *config.Service, live *orchestrator.Liv
 	}
 
 	// init
+	if svc.Privileged != live.Privileged {
+		diffs = append(diffs, FieldDiff{Field: "privileged", Before: fmt.Sprint(live.Privileged), After: fmt.Sprint(svc.Privileged)})
+	}
 	wantInit := svc.Init != nil && *svc.Init
 	if wantInit != live.Init {
 		diffs = append(diffs, FieldDiff{
@@ -540,160 +659,6 @@ func shortImageID(id string) string {
 		return id[:12]
 	}
 	return id
-}
-
-// diffPorts returns FieldDiff entries for port binding changes.
-func diffPorts(desired, live []config.PortBinding) []FieldDiff {
-	key := func(p config.PortBinding) string {
-		proto := p.Protocol
-		if proto == "" {
-			proto = "tcp"
-		}
-		return fmt.Sprintf("%s/%s", p.Target, proto)
-	}
-
-	compatible := func(dp, lp config.PortBinding) bool {
-		if key(dp) != key(lp) || (dp.Published != lp.Published && !(dp.Published == "0" && lp.Published != "" && lp.Published != "0")) {
-			return false
-		}
-		if dp.HostIP == "" {
-			return lp.HostIP == "" || lp.HostIP == "0.0.0.0" || lp.HostIP == "::"
-		}
-		return dp.HostIP == lp.HostIP
-	}
-
-	// Match individual bindings, not just target/protocol: several host
-	// addresses or ports can publish the same container port.
-	live = append([]config.PortBinding(nil), live...)
-	sort.Slice(live, func(i, j int) bool {
-		a, b := live[i], live[j]
-		if key(a) != key(b) {
-			return key(a) < key(b)
-		}
-		if a.Published != b.Published {
-			return a.Published < b.Published
-		}
-		return a.HostIP < b.HostIP
-	})
-	// Treat a matching IPv4/IPv6 pair as one default binding before
-	// assignment, unless an explicit desired address could use either row.
-	// Such rows must remain independently matchable for drift reporting.
-	explicitMatch := func(lp config.PortBinding) bool {
-		for _, dp := range desired {
-			if dp.HostIP != "" && compatible(dp, lp) {
-				return true
-			}
-		}
-		return false
-	}
-	type portSlot struct{ first, second int }
-	var slots []portSlot
-	grouped := make([]bool, len(live))
-	for i, lp := range live {
-		if grouped[i] {
-			continue
-		}
-		slot := portSlot{first: i, second: -1}
-		if !explicitMatch(lp) && (lp.HostIP == "0.0.0.0" || lp.HostIP == "::") {
-			for j := i + 1; j < len(live); j++ {
-				other := live[j]
-				if !grouped[j] && !explicitMatch(other) && key(lp) == key(other) && lp.Published == other.Published && ((lp.HostIP == "::" && other.HostIP == "0.0.0.0") || (lp.HostIP == "0.0.0.0" && other.HostIP == "::")) {
-					slot.second, grouped[j] = j, true
-					break
-				}
-			}
-		}
-		slots = append(slots, slot)
-	}
-	// An allocated port or wildcard can match several rows. Find a maximum
-	// matching instead of greedily consuming a row needed by a specific rule.
-	owners := make([]int, len(slots))
-	for i := range owners {
-		owners[i] = -1
-	}
-	var assign func(int, []bool) bool
-	assign = func(d int, seen []bool) bool {
-		for i, slot := range slots {
-			if seen[i] || !compatible(desired[d], live[slot.first]) {
-				continue
-			}
-			seen[i] = true
-			if owners[i] == -1 || assign(owners[i], seen) {
-				owners[i] = d
-				return true
-			}
-		}
-		return false
-	}
-	for i := range desired {
-		assign(i, make([]bool, len(slots)))
-	}
-	matched := make([]bool, len(desired))
-	used := make([]bool, len(live))
-	for i, owner := range owners {
-		if owner >= 0 {
-			matched[owner], used[slots[i].first] = true, true
-			if slots[i].second >= 0 {
-				used[slots[i].second] = true
-			}
-		}
-	}
-	var diffs []FieldDiff
-	var unmatched []config.PortBinding
-	for i, dp := range desired {
-		if !matched[i] {
-			unmatched = append(unmatched, dp)
-		}
-	}
-	// Docker may expand one default binding to a pair with the SAME allocated port.
-	for i, owner := range owners {
-		if owner < 0 || desired[owner].HostIP != "" || slots[i].second >= 0 {
-			continue
-		}
-		other := live[slots[i].first]
-		for j, lp := range live {
-			if !used[j] && lp.Published == other.Published && compatible(desired[owner], lp) && ((lp.HostIP == "::" && other.HostIP == "0.0.0.0") || (lp.HostIP == "0.0.0.0" && other.HostIP == "::")) {
-				used[j] = true
-				break
-			}
-		}
-	}
-	for _, dp := range unmatched {
-		diff := FieldDiff{Field: "port." + key(dp), After: portStr(dp)}
-		for i, lp := range live {
-			if !used[i] && key(dp) == key(lp) {
-				used[i] = true
-				diff.Before = portStr(lp)
-				break
-			}
-		}
-		diffs = append(diffs, diff)
-	}
-	for i, lp := range live {
-		if !used[i] && lp.Published != "" {
-			diffs = append(diffs, FieldDiff{Field: "port." + key(lp), Before: portStr(lp)})
-		}
-	}
-	sort.Slice(diffs, func(i, j int) bool {
-		if diffs[i].Field != diffs[j].Field {
-			return diffs[i].Field < diffs[j].Field
-		}
-		if diffs[i].Before != diffs[j].Before {
-			return diffs[i].Before < diffs[j].Before
-		}
-		return diffs[i].After < diffs[j].After
-	})
-	return diffs
-}
-
-func portStr(p config.PortBinding) string {
-	if p.Published == "" {
-		return p.Target
-	}
-	if p.HostIP != "" {
-		return fmt.Sprintf("%s:%s->%s", p.HostIP, p.Published, p.Target)
-	}
-	return fmt.Sprintf("%s->%s", p.Published, p.Target)
 }
 
 // diffVolumes returns FieldDiff entries for volume mount changes.

@@ -40,11 +40,15 @@ func (e usageError) Error() string { return e.msg }
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "agent" {
-		os.Exit(agentcmd.Main(os.Args[2:], os.Stdout, os.Stderr, true))
+		os.Exit(agentcmd.Main(os.Args[2:], os.Stdout, os.Stderr, true, executeSavedUpdate))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "_managed-operation" {
 		logger.Init(0)
 		os.Exit(exitCodeFor(runManagedOperation(context.Background(), os.Args[2:])))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "_prepared-capture" {
+		logger.Init(0)
+		os.Exit(exitCodeFor(runPreparedCaptureChild(context.Background(), os.Args[2:], os.Stdin, os.Stdout)))
 	}
 	// Strict named argv must see raw tokens before global verbosity stripping.
 	// In particular, a value that resembles -v or a binding flag is still a value.
@@ -59,7 +63,7 @@ func main() {
 	}
 	if leading < len(args) {
 		namespace := args[leading]
-		named := namespace == "preflight" || namespace == "preflight-capabilities" || (namespace == cmdOperation && namedBindingIntent(args[leading+1:]))
+		named := namespace == "broker-profile-info" || namespace == "broker-local" || namespace == "broker-init" || namespace == "broker-retirement-prepare" || namespace == "broker-prepare" || namespace == "broker-preflight" || namespace == "broker-managed-operation" || namespace == "preflight" || namespace == "preflight-capabilities" || (namespace == cmdOperation && namedBindingIntent(args[leading+1:]))
 		if named {
 			strict := append([]string{}, args[leading:]...)
 			if leading > 0 {
@@ -127,6 +131,24 @@ func exitCodeFor(err error) int {
 }
 
 func run(args []string) (retErr error) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "broker-profile-info":
+			return runBrokerProfileInfo(args[1:], os.Stdout)
+		case "broker-local":
+			code := agentcmd.LocalBroker(context.Background(), args[1:], os.Stdin, os.Stdout)
+			if code != 0 {
+				return protocolExit{code}
+			}
+			return nil
+		case "broker-init", "broker-prepare", "broker-retirement-prepare", "broker-preflight", "broker-managed-operation":
+			return runBrokerCLI(context.Background(), args[0], args[1:], os.Stdin, os.Stdout)
+		}
+	}
+	// New value-free broker discovery never activates retired secret execution.
+	if len(args) > 0 && args[0] == "broker-requirements" {
+		return runBrokerRequirements(context.Background(), args[1:], os.Stdout)
+	}
 	if len(args) > 0 && args[0] == "preflight" {
 		return runNamedPreview(context.Background(), args[1:], os.Stdout)
 	}
@@ -205,6 +227,8 @@ func run(args []string) (retErr error) {
 		fmt.Fprintf(os.Stderr, `Usage: dill [flags] <command>
 
 Commands:
+  diagnostics  Export a local private support bundle; application logs are opt-in
+  lock        Pin project images; --update NAME refreshes a service or job
   up        Start all services (default)
   down      Stop and remove services; retain networks
   teardown  Remove containers and images; retain volumes and networks
@@ -261,7 +285,7 @@ Flags:
 	// Reject before any local parser, env-file, evaluator or SDK access.
 	if safe {
 		switch cmd {
-		case cmdInit, cmdFmt, cmdDoctor, cmdStacks, cmdLs:
+		case "diagnostics", "lock", cmdInit, cmdFmt, cmdDoctor, cmdStacks, cmdLs:
 			return config.ErrSecretUnavailable
 		}
 	}
@@ -326,6 +350,8 @@ Flags:
 		return err
 	case cmdStatus:
 		return runStatus(ctx, opts, commandArgs)
+	case "diagnostics":
+		return runDiagnostics(ctx, opts, commandArgs)
 	case cmdDoctor:
 		return runDoctor(ctx, opts, commandArgs)
 	case cmdCaps:
@@ -344,6 +370,8 @@ Flags:
 		return runCp(ctx, opts, commandArgs)
 	case cmdConfig:
 		return runConfig(ctx, opts, commandArgs)
+	case "lock":
+		return runLock(ctx, commandArgs)
 	case cmdInit:
 		return runInit(opts, commandArgs)
 	case cmdValidate:

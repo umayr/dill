@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/umayr/dill/internal/hostagent"
 )
 
 type httpsBackend uint8
@@ -35,18 +37,38 @@ var httpsRoutes = [...]struct {
 	grant        string
 	backend      httpsBackend
 }{
+	{http.MethodGet, "/v1/broker-secrets/journal", "broker-status", httpsApply},
+	{http.MethodPost, "/v1/broker-secrets/requirements/", "broker-requirements", httpsApply},
+	{http.MethodPost, "/v1/broker-secrets/prepare/", "broker-prepare", httpsApply},
+	{http.MethodPost, "/v1/broker-secrets/retire/", "broker-retire", httpsApply},
+	{http.MethodPost, "/v1/broker-secrets/review/", "broker-review", httpsApply},
+	{http.MethodPost, "/v1/broker-secrets/apply/", "broker-apply", httpsApply},
+	{http.MethodGet, "/v1/broker-secrets/operations/", "broker-status", httpsApply},
 	{http.MethodPost, "/v1/session", monitorGrant, httpsMonitor},
+	{http.MethodGet, "/v1/capabilities", monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/inventory", monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/inspect", monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/logs", monitorGrant, httpsMonitor},
+	{http.MethodPost, hostagent.ContainerMemoryPath, monitorGrant, httpsMonitor},
+	{http.MethodPost, hostagent.ContainerMetricsPath, monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/snapshots", "stage", httpsStaging},
 	{http.MethodGet, "/v1/snapshots/", "manifest", httpsStaging},
 	{http.MethodPost, "/v1/deploy/preview", "preview", httpsPreview},
 	{http.MethodPost, "/v1/deploy/apply", "apply", httpsApply},
 	{http.MethodPost, "/v1/deploy/journal-apply", "journal-apply", httpsApply},
+	{http.MethodPost, "/v1/deploy/checked-apply", "checked-apply", httpsApply},
+	{http.MethodPost, preparedCandidatesPath, "candidate-prepare", httpsApply},
+	{http.MethodPost, preparedApplyPath, "candidate-apply", httpsApply},
 	{http.MethodPost, "/v1/deploy/fence", "fence", httpsApply},
+	{http.MethodGet, "/v1/deploy/journal", "journal", httpsApply},
 	{http.MethodPost, "/v1/deploy/remove-preview", "remove-preview", httpsApply},
 	{http.MethodPost, "/v1/deploy/remove", "remove", httpsApply},
+	{http.MethodPost, "/v1/deploy/start-preview", "start-preview", httpsApply},
+	{http.MethodPost, "/v1/deploy/start", "start", httpsApply},
+	{http.MethodPost, "/v1/deploy/stop-preview", "stop-preview", httpsApply},
+	{http.MethodPost, "/v1/deploy/stop", "stop", httpsApply},
+	{http.MethodPost, "/v1/deploy/restart-preview", "restart-preview", httpsApply},
+	{http.MethodPost, "/v1/deploy/restart", "restart", httpsApply},
 	{http.MethodGet, "/v1/deploy/operations/", "status", httpsApply},
 }
 
@@ -105,6 +127,13 @@ func authenticatedHTTPS(monitor, staging, preview, apply http.Handler, monitorTo
 				}
 				if !allowed {
 					http.Error(w, "forbidden", http.StatusForbidden)
+					return
+				}
+				if route.path == hostagent.ContainerMemoryPath && !monitorMemoryEnabled(handler) || route.path == hostagent.ContainerMetricsPath && !monitorMetricsEnabled(handler) || preparedPath(route.path) && !preparedHTTPSAvailable(handler, route.path) {
+					break
+				}
+				if route.path == "/v1/capabilities" {
+					writeHTTPSCapabilities(w, backends[:], deployEnabled, deployGrants)
 					return
 				}
 				handler.ServeHTTP(w, r)

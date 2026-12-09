@@ -18,6 +18,22 @@ import (
 // shared with the CLI; callers constructing them must provide normalized Pkl
 // equivalents, including BaseDir for relative mounts.
 type Config = config.DillConfig
+type VolumeDeclaration = config.VolumeDeclaration
+type VolumeOwnership = config.VolumeOwnership
+
+const (
+	VolumeManaged  = config.VolumeManaged
+	VolumeExternal = config.VolumeExternal
+)
+
+// BindVolumes validates volume declarations in a programmatically built config.
+func BindVolumes(cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config is required")
+	}
+	return config.BindVolumes(cfg)
+}
+
 type Service = config.Service
 type HealthCheck = config.HealthCheck
 type SecretRequirement = config.SecretRequirement
@@ -30,6 +46,8 @@ type LiveConfig = orchestrator.LiveConfig
 var ErrNotFound = orchestrator.ErrNotFound
 
 // PlanSource is the read-only capability required to compute a plan.
+// InspectConfig must return current ownership labels for each existing container,
+// including orphan candidates: ListStack alone does not prove ownership.
 type PlanSource = plan.Source
 
 // Plan, Change, FieldDiff and ChangeKind describe the shared CLI plan.
@@ -155,7 +173,15 @@ func ComputePlan(ctx context.Context, cfg *Config, source PlanSource, stack stri
 	if err := config.ValidateContainerNames(cfg.Services, stack); err != nil {
 		return nil, fmt.Errorf("invalid config: %w", err)
 	}
-	return plan.Compute(ctx, cfg, source, stack)
+	p, err := plan.Compute(ctx, cfg, source, stack)
+	if err != nil {
+		return nil, err
+	}
+	if err := plan.PropagateReplacements(p, cfg.Services, nil); err != nil {
+		return nil, err
+	}
+	p.PopulateHooks(cfg)
+	return p, nil
 }
 
 // PlanEngine is a read-only planning source that owns its connection.

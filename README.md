@@ -1,6 +1,6 @@
 # Dill
 
-**Availability:** the Alpha disposable profile and strict file-secret entrypoints are disabled. See [disabled features and retained protections](docs/disabled-alpha-secrets.md).
+**Availability:** the Alpha disposable profile and strict file-secret entrypoints are disabled. See [disabled features and retained protections](docs/disabled-alpha-secrets.md). Central static-secret delivery uses the separate, explicitly provisioned [broker contract](docs/broker-secrets.md), not those retired paths.
 
 See the [roadmap](ROADMAP.md) for the Dill/Brine vision, ownership boundaries,
 phased implementation tickets, and evaluated experimental Pkl design examples.
@@ -43,6 +43,8 @@ explicit error; unset them or use `DILL_PKL_PATH` for a separately managed binar
 See [schema release and migration notes](docs/schema-release.md).
 
 ## Usage
+
+**Pruning is opt-in for ordinary CLI deployments.** `dill up` retains containers for services removed from the project. Review `dill plan --prune` before `dill up --prune`; full-stack pruning removes owned orphans before executing the service graph, and a later service failure does not restore them. Partial service selection does not prune other services. `dill diff` remains an inventory comparison and can report omitted services even when ordinary `up` will retain them. Remote checked deployments retain their existing no-prune policy. Each Dill process limits Docker and Podman image pulls to two concurrent transfers; independent processes do not share this limit.
 
 By default, Dill uses the Podman socket. You can switch to Docker by setting `engine = "docker"` in your configuration. Use `--engine-socket unix:///absolute/path` to pin all engine operations to one local endpoint instead of ambient defaults; see [endpoint precedence and limitations](docs/local-engine-endpoints.md). This is not authenticated target identity, trusted contexts, cross-process locking or a machine mutation API. Run `dill caps --engine podman` for known adapter limits; see the [capability matrix](docs/capabilities.md) for migration notes and verification gaps.
 
@@ -157,6 +159,24 @@ removing a retained network manually. See [lifecycle failures](docs/lifecycle-fa
 `rm` and `teardown` prompt before destructive removal; pass
 `--yes`/`-y` for automation. `stop` and `down` do not prompt.
 
+### Pin images with `dill.lock`
+
+Run `dill lock --file compose.pkl` beside a trusted project, review the generated sibling `dill.lock`, and commit it with the configuration. Lock generation resolves service **and job** references to registry manifest digests (the index digest for multi-platform images), not engine-local image IDs. Repeating the command preserves matching entries. Use `dill lock --file compose.pkl --update web` to refresh the entry named `web`; review the diff before deploying. Neither command deploys anything. A failed generation leaves the previous lock in place.
+
+Configuration loading uses the lock when present and rejects stale, missing, or extra entries. A changed registry tag cannot silently change the selected image, even with `pullPolicy = "always"`. If the pinned digest disappears from the registry and is not available locally under the requested policy, deployment fails; update the lock deliberately rather than expecting a tag fallback. Projects without a lock retain tag-based behavior. Include the lock alongside the entrypoint in every deployment snapshot; deliberately omitting it selects unlocked behavior. A lock pins images, not external volumes, bind contents, or database state.
+
+### Service entrypoints and privileged deployment
+
+`entrypoint = List("/bin/sh", "-c", "…")` overrides the image entrypoint as an argument vector; omit it to inherit the image default. `command` remains a separate argument list.
+
+`privileged = true` requests host-level privileges; the declaration alone does not authorize them. For trusted workloads only, explicitly pass `dill up --allow-privileged --engine-socket /absolute/path/to/socket` on the operator machine. Docker and Podman must report rootful operation. Do not expose this flag through unattended or remote deployment: checked execution does not grant this authority. Rootless Podman cannot provide equivalent host access.
+
+### Export a local diagnostics bundle
+
+`dill diagnostics -f compose.pkl --output report.tar.gz` creates a new owner-only archive. It records versions, service states, configured health-check readiness and plan counts, not environment values, raw inspect results, project files or credentials. Unavailable observations remain unknown. To include an offline operation outcome, supply `--state-dir`, `--journal-id` and `--request-id` from the original request; an unavailable journal does not establish success.
+
+Logs are omitted unless explicitly selected, e.g. `--include-logs web --since 15m`. Up to eight services, 200 lines and 256 KiB per service; partial reads are marked. **Application logs are not guaranteed secret-free. Review locally before sharing.** Nothing is uploaded and existing files are not overwritten. Use on trusted local projects only: loading a configuration evaluates Pkl.
+
 ### External commands
 
 Dill can launch a separately installed executable named `dill-NAME` on `PATH`
@@ -186,18 +206,18 @@ and [snapshot staging](docs/snapshot-staging.md).
 run `dill import compose compose.yaml > compose.pkl` (or invoke `dill-import`
 directly). Review the generated file before deployment: it may contain
 plaintext environment values. Use `--schema URI` before the input filename to
-select a schema; the default is the published `dill@0.5.0` schema. The importer
+select a schema; the default is an immutable Dill schema source revision. For offline evaluation use the `dill.pkl` from the same Dill revision as the importer. The importer
 does not fetch schemas, evaluate Pkl, contact an engine, or modify files itself.
 Its output uses the schema's default engine (currently Podman); select the
 appropriate engine before deploying.
 
-The initial importer accepts explicit images, string-valued environment maps,
+The importer translates short-form `depends_on` to explicit `started` edges (not Dill’s readiness-aware string shorthand). Long-form edges can also wait for an explicit health check or successful completion. Native dependency objects can declare `required = false` and `onReplace = "restart"` or `"recreate"`. Ordinary `up` shows dependent actions when an owner is replaced; it refuses to disrupt an existing unselected consumer. A restart preserves the consumer container ID. An observed failed optional condition is reported as partial, not success. Successful consumers are retained; unknown engine state and deadlines are not optional. Ordinary configured stop and removal attempt selected dependents before their prerequisites. See the [dependency mapping and limits](docs/compose-import-compatibility.md#dependencies).
+
+The importer accepts explicit images, string-valued environment maps,
 quoted published TCP/UDP port mappings, and long-form absolute bind mounts with
 `type`, `source`, `target`, optional `read_only`, and an explicit
 `bind: {create_host_path: false}`. This avoids Compose's default host-directory
-creation, which Dill's bind mounts do not provide. It deliberately rejects
-other fields, including builds, dependency conditions, named volumes,
-interpolation, aliases and implicit environment values. It does not infer
+creation, which Dill's bind mounts do not provide. Explicit external volume names, literal command/entrypoint vectors, string labels and users, and ordinary restart policies are supported. It rejects builds, implicit volume names, Compose restart propagation, interpolation, aliases and implicit environment values. `network_mode: service:vpn` maps to a [managed network owner](docs/managed-network-owner.md); other network modes are not inferred. It does not infer
 Compose networking, volume ownership or host bind-mount safety. Review the
 result, select the correct engine and run `dill validate` and `dill plan`
 before applying; conversion does not guarantee equivalent runtime behavior.
@@ -307,21 +327,39 @@ to normal OS scheduling. A broken/full output may prevent any final/diagnostic.
 | `1`  | Operational failure, `plan`/`doctor` detected drift or issues |
 | `2`  | Invalid configuration or usage error (unknown command, bad flag, unknown service, invalid format) |
 
-## Integration Tests
+## Following an ordinary deployment
 
-Dill has opt-in integration tests that exercise the real Docker and Podman APIs:
+| If you're debugging… | Start here |
+|---|---|
+| A value that differs from the Pkl source | [`config.Load`](internal/config/loader.go) evaluates and decodes the project; [normalization](internal/config/normalize.go) turns ports and mounts into the values the planner and adapters use. |
+| An unexpected create, recreate, or removal | [`plan.Compute`](internal/plan/plan.go) compares desired services to read-only engine observations. [Port matching](internal/plan/ports.go) accounts for dynamically allocated ports and dual-stack listeners. A remove in the inventory diff does not itself authorize pruning. |
+| A command that planned correctly but acted differently | Start at [`runUpConfig`](cmd/dill/up.go). For ordinary `up`, [`core.Deploy`](core/deploy.go) handles service selection, pulls, replanning, and pruning; [`Graph.Run`](internal/dag/dag.go) executes the dependency-ordered actions. |
+| A behavior specific to one engine | Follow the [engine interface](internal/orchestrator/orchestrator.go) to the [Docker](internal/orchestrator/docker.go) or [Podman](internal/orchestrator/podman.go) adapter. Compare how both create **and inspect** the same setting: the next plan reads it back. |
+
+For a checked deployment, trace the [agent apply path](internal/agentcmd/deployment_apply.go) instead. Ordinary `core.Deploy` does not supply its authorization or recovery guarantees.
+
+## Testing
+
+Start with `make build test vet validate` with the pinned Pkl on `PATH`. This
+checks the tagged Go build, unit tests, static analysis, and schema examples.
+Use `make integration-test-offline` for CLI subprocess and fixture tests. It
+ignores engine and Alpha qualification opt-ins; a green run is not evidence
+that either adapter works against a live engine.
+
+For engine behavior, run the same integration suite on each disposable engine:
 
 ```
-DILL_TEST_ENGINE=docker make integration-test
+DILL_TEST_ENGINE=docker DOCKER_HOST=unix:///var/run/docker.sock make integration-test
 DILL_TEST_ENGINE=podman PODMAN_SOCKET=unix:///tmp/podman.sock make integration-test
 ```
 
 Run these against a disposable, isolated engine: the tests create and remove
 containers, networks, volumes, and images. `make integration-test` requires an
-explicit engine selection. `make integration-test-offline` runs the same tagged
-suite without requiring an engine, but real-engine and explicitly qualified
-Alpha tests can skip; its success is not engine qualification. Alpha tests still
-require their documented opt-ins even with an engine selected.
+explicit engine selection. Alpha tests still require their documented opt-ins
+even with an engine selected.
+
+Both Make targets build the CLI once per run and share it across test cases.
+Set `DILL_BINARY` to an absolute path to test an existing build instead.
 
 Useful integration-test knobs:
 
@@ -387,6 +425,17 @@ as-is.
 
 ### Volumes
 
+Optional project declarations separate **ownership** from mount access. The `VolumeOwnership` enum is `"managed" | "external"`. For example, inside `config`:
+
+```pkl
+volumes {
+  ["db-data"] { ownership = "external"; name = "existing_postgres_data" }
+  ["cache"] { ownership = "managed" }
+}
+```
+
+Reference these in a service with `volumes = List("db-data:/var/lib/postgresql/data", "cache:/cache")`. Managed declarations accept an optional engine `name`, `driver`, `driverOptions`, and `labels`. Support for a given driver depends on the target; do not store credentials in driver options. Existing managed volumes must match ownership and creation settings. External declarations require an exact name and forbid creation settings. A missing external volume blocks ordinary deployment before creation; do not concurrently remove volumes during deployment. `dill plan` shows the creation/reuse decision for referenced declarations. Neither declaration grants permission to delete volume data. This is an ordinary CLI feature, not a checked remote volume-provisioning contract. Existing undeclared shorthand and inline mounts retain their old behavior.
+
 Named volumes are stack-scoped by default: `pg-data:/var/lib/postgresql/data`
 creates `<stack>_pg-data`. Two stacks declaring the same logical volume get two
 independent volumes. `dill teardown` retains stack-labelled named volumes and
@@ -446,5 +495,5 @@ configuration hash on either version.
 - **Type Safety:** Catch invalid ports or misspelled parameters in your IDE.
 - **Programmability:** Use loops, conditionals, and variables to build complex architectures.
 - **Engine Agnostic:** Deploy securely with Podman's daemonless architecture, or fallback to Docker when needed.
-- **DAG Startup:** Services with `dependsOn` start in order and only after their dependencies are healthy.
+- **DAG startup:** A string in `dependsOn` preserves Dill’s original behavior: wait for the dependency’s health check if configured, otherwise for running. To choose per edge, use `dependsOn = List(new Dependency { service = "db"; condition = "healthy" }, new Dependency { service = "migration"; condition = "completed" })`. The `DependencyCondition` enum is `"started" | "healthy" | "completed"`. `started` releases after a successful container start; `healthy` needs an enabled, declared check. Completion requires a non-restarting service and a known zero exit status. A failed or unknown exit cannot release the dependent; ordinary repeat `up` does not rerun an unchanged completed migration. These explicit conditions are for ordinary service deployments, not checked remote execution or lifecycle-job dependencies.
 - **Image-aware updates:** `pullPolicy: always` pulls before planning and recreates only when the image ID actually changed.

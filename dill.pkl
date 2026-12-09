@@ -77,6 +77,14 @@ class Job {
   afterJobs: List<String>?
 }
 
+typealias DependencyCondition = "started" | "healthy" | "completed"
+class Dependency {
+  service: String
+  condition: DependencyCondition
+  required: Boolean = true
+  onReplace: "none" | "restart" | "recreate" = "none"
+}
+
 class Service {
   hooks: LifecycleHooks?
   image: String
@@ -88,12 +96,15 @@ class Service {
   volumes: List<Mount | String>?
   ports: List<Port | String>?
   labels: Mapping<String, String>?
-  dependsOn: List<String>?
+  dependsOn: List<String | Dependency>?
+  entrypoint: List<String>?
   command: List<String>?
   networkMode: String?
+  networkOwner: String? // ordinary deployment: join this stack service by its inspected container ID
   healthcheck: HealthCheck?
   user: String?
   init: Boolean?
+  privileged: Boolean = false
   capAdd: List<String>?
   devices: List<String>?
   cpuset: String?
@@ -115,7 +126,17 @@ class Service {
   pidsLimit: Int?
 }
 
+typealias VolumeOwnership = "managed" | "external"
+class Volume {
+  ownership: VolumeOwnership = "managed"
+  name: String?
+  driver: String?
+  driverOptions: Mapping<String, String>?
+  labels: Mapping<String, String>?
+}
+
 class DillConfig {
+  volumes: Mapping<String, Volume> = new {}
   /// Stack name used for container labels and network naming.
   /// When omitted, a deterministic adjective-animal name is derived from the config file path.
   name: String?
