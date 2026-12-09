@@ -113,6 +113,88 @@ func TestLocalStopJournalInterrupted(t *testing.T) {
 	}
 }
 
+func TestLocalStopJournalProcessDeath(t *testing.T) {
+	prior, req, next := testLocalStopSelection(1, "app"), testLocalStopSelection(2, "app"), testLocalStopSelection(3, "app")
+	runLocalStopTestWriter(func(ctx context.Context, path, root string, checkpoint func(string) error) error {
+		return testLocalStopEvidence(ctx, path, root, req, "succeeded", "complete", checkpoint)
+	})
+	unavailable := localStopOutcome{State: localStopUnavailable}
+	unresolved := localStopOutcome{localStopUnresolved, "unknown", "unknown"}
+	committed := localStopOutcome{localStopTerminal, "succeeded", "complete"}
+	for _, tc := range []struct {
+		phase                string
+		want                 localStopOutcome
+		changedHeads         int
+		staged, result, link bool
+	}{
+		{"local-stop-before-reservations", unresolved, 0, false, false, false},
+		{"local-stop-reservation-written", unresolved, 1, false, false, false},
+		{"local-stop-result-staged", unavailable, 3, true, false, false},
+		{"local-stop-before-commit", unresolved, 3, false, true, false},
+		{"local-stop-committed", committed, 3, false, true, true},
+	} {
+		t.Run(tc.phase, func(t *testing.T) {
+			ctx := testLocalStopJournalContext(t)
+			path, root := createTestLocalStopRoot(t)
+			if err := testLocalStopEvidence(ctx, path, root, prior, "succeeded", "none", nil); err != nil {
+				t.Fatal(err)
+			}
+			initial := snapshotTestLocalStopRoot(t, path)
+			var before map[string]string
+			killLocalStopTestWriter(t, ctx, "TestLocalStopJournalProcessDeath", tc.phase, path, root, func() {
+				before = snapshotTestLocalStopRoot(t, path)
+				assertLocalStopAdmissionBusy(t, ctx, path, root)
+				blocked, cancel := context.WithTimeout(ctx, 80*time.Millisecond)
+				defer cancel()
+				if got := inspectLocalStopOutcome(blocked, path, root, req); got != unavailable || blocked.Err() != context.DeadlineExceeded {
+					t.Fatalf("lookup did not wait for the writer's scope lock: %+v", got)
+				}
+			})
+			changedHeads, slots := 0, 0
+			for name, value := range before {
+				if strings.HasSuffix(name, ".json") && initial[name] != value {
+					changedHeads++
+				}
+				if strings.HasSuffix(name, ".pending") && value != "" {
+					slots++
+				}
+			}
+			_, result := before[resultName(req.ID, false)]
+			_, link := before[commitName(req.ID, false)]
+			if before[req.ID+localStopBindingSuffix] == "" || changedHeads != tc.changedHeads ||
+				slots > 1 || (slots == 1) != tc.staged || result != tc.result || link != tc.link {
+				t.Fatal("fixture did not stop at the expected on-disk boundary")
+			}
+			if got := inspectLocalStopOutcome(ctx, path, root, req); got != tc.want {
+				t.Fatalf("lookup after SIGKILL = %+v, want %+v", got, tc.want)
+			}
+			old := localStopOutcome{localStopTerminal, "succeeded", "none"}
+			if tc.staged {
+				old = unavailable
+			}
+			if got := inspectLocalStopOutcome(ctx, path, root, prior); got != old {
+				t.Fatalf("prior outcome changed after SIGKILL: %+v", got)
+			}
+			if testLocalStopEvidence(ctx, path, root, req, "succeeded", "none", nil) == nil ||
+				(!tc.link && testLocalStopEvidence(ctx, path, root, next, "succeeded", "none", nil) == nil) ||
+				!reflect.DeepEqual(before, snapshotTestLocalStopRoot(t, path)) {
+				t.Fatal("lookup or denied admission changed exact evidence after SIGKILL")
+			}
+			if err := testLocalStopEvidence(ctx, path, root, testLocalStopSelection(4, "other"), "succeeded", "none", nil); err != nil {
+				t.Fatal("disjoint scope did not progress after SIGKILL", err)
+			}
+			if tc.link {
+				if err := testLocalStopEvidence(ctx, path, root, next, "succeeded", "none", nil); err != nil {
+					t.Fatal("settled scope did not progress after SIGKILL", err)
+				}
+				if got := inspectLocalStopOutcome(ctx, path, root, req); got != committed {
+					t.Fatalf("committed request lost across newer head: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestLocalStopJournalRejectsWrongEvidence(t *testing.T) {
 	for _, corruption := range []string{"independent-marker", "wrong-request-pair", "missing-reservation"} {
 		t.Run(corruption, func(t *testing.T) {
