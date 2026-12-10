@@ -8,7 +8,7 @@ The named **`protocol-foundation-1`** gate separates protocol plumbing from depl
 
 Foundation scope is discovery, one metadata-only check, and shared envelope codecs/fixtures. It establishes exact compatibility, bounded framing, safe errors and independent outcome axes. It provides **no IR, artifact render/validation/apply, target discovery, engine/provider access, secret resolution, locking, persistence or durable control**. `dill caps` keeps its existing static adapter-discovery name, output and semantics.
 
-Full #19 still requires secret-safe normalized artifacts, Pkl-free semantic validation/application with ownership/policy/live checks, target identity, runtime outcomes and Brine integration evidence. The foundation enables #38/#16 contracts and their later #10 integration; it does not certify them or require their runtime features first. See the [ticket sequencing rules](TICKETS.md#19-staged-dependency-gate).
+Full #19 still requires secret-safe normalized artifacts, Pkl-free semantic validation/application with ownership/policy/live checks, target identity, runtime outcomes and Brine integration evidence. The foundation enables #38/#16 contracts and their later #10 integration; it does not certify them or require their runtime features first. See the [staged dependency gate](#staged-dependency-gate) below.
 
 ## Commands and compatibility
 
@@ -165,3 +165,24 @@ Gate passage requires independent implementation review, recorded passing build/
 6. Regression tests preserve existing caps, plan/diff exit behavior and destructive prompts. No deployable IR or target/provider/apply capability is offered; no legacy secret-bearing output is routed through the new namespace.
 
 Foundation gate passage does not close full #19; its remaining acceptance criteria still apply. Any additional operation, artifact path, target identity/security policy, provider, durable control or changed wire rule requires a separate scope review; none is authorized here.
+
+## Staged dependency gate
+
+The implemented experimental foundation provides metadata-only protocol
+discovery/check/codec behavior. Its **`protocol-foundation-1`** gate is defined
+in the [protocol foundation contract](protocol-contract-19-proposal.md) and
+passes after independent review, passing full final-head CI and merge to main.
+
+For downstream **contract work**, #19 prerequisites recorded on issues may be
+satisfied by that named foundation gate rather than full #19 closure. This
+allows #38/#16 and subsequent #10 contracts to establish reference-safe IR,
+semantic hashes and late secret resolution without waiting for #19 to provide
+those dependent features first. All other prerequisites remain in force.
+
+Foundation passage does not authorize artifact export/apply, target/provider
+access, managed mutation or durable control. Each runtime capability still needs
+its own safety contracts and verification. **#19 remains OPEN** until full
+secret-safe artifacts, Pkl-free semantic validation/application, target checks,
+runtime outcomes and Brine integration acceptance are met. In particular,
+Brine's managed mutations still require #47/#42 and the applicable runtime
+capabilities; protocol codec fixtures alone are not integration evidence.

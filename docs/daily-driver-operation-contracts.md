@@ -1,6 +1,6 @@
 # Proposal: extend qualified operation recovery and prepared candidates
 
-Status: **review proposal**, not shipped behavior. Scope: [Dill #42](https://github.com/umayr/dill/issues/42), [Dill #43](https://github.com/umayr/dill/issues/43), [Brine #6](https://github.com/umayr/brine/issues/6). Baseline: Dill v0.13.1 paired with Brine bundling that release. No implementation, mode changes, or new grants in this proposal.
+Status: **review proposal**. The stateless prepared-update subset has since shipped; its supported contract is [prepared managed updates](prepared-managed-update-contract.md). The rest remains unimplemented. Scope: [Dill #42](https://github.com/umayr/dill/issues/42), [Dill #43](https://github.com/umayr/dill/issues/43), [Brine #6](https://github.com/umayr/brine/issues/6). Baseline: Dill v0.13.1 paired with Brine bundling that release. No implementation, mode changes, or new grants in this proposal.
 
 ## What already exists
 
