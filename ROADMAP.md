@@ -2,7 +2,7 @@
 
 Status: **implementation vision and experimental contracts**, not a list of shipped features. The checked-in `dill.pkl` remains the supported schema. Examples under `docs/design/examples/` are evaluated Pkl authoring prototypes; current Dill MUST NOT be expected to deploy their output. No `@NEXT` package exists.
 
-Companion: [Brine roadmap](https://github.com/umayr/brine/blob/docs/roadmap-architecture/ROADMAP.md). The [coordinated ticket index](docs/design/TICKETS.md) links every implementation issue and its prerequisites. Implement the ticket contract, not an earlier speculative chat example. If a design cannot be implemented safely, report the conflict instead of silently approximating it.
+Companion: [Brine roadmap](https://github.com/umayr/brine/blob/main/ROADMAP.md). Open [Dill](https://github.com/umayr/dill/issues) and [Brine](https://github.com/umayr/brine/issues) issues record each implementation contract, its prerequisites and shipped status. Implement the ticket contract, not an earlier speculative chat example. If a design cannot be implemented safely, report the conflict instead of silently approximating it.
 
 ## 1. Product and audience
 
@@ -144,7 +144,7 @@ Docker/Podman remain primary. Explore Apple `container` only after capability co
 
 ## 8. Delivery phases and acceptance gates
 
-The [ticket index](docs/design/TICKETS.md) is authoritative for prerequisite links; phases describe outcomes, not permission to skip dependencies.
+Issue dependencies are authoritative for prerequisites; phases describe outcomes, not permission to skip dependencies.
 
 The implemented experimental [#19 foundation](docs/design/protocol-contract-19-proposal.md#dependency-gate) is limited to protocol discovery/check/codec behavior, with no IR, apply, target or provider capability. Its **`protocol-foundation-1`** gate passes after independent review, passing full final-head CI and merge to main. Downstream contracts may use that passed gate instead of waiting for full #19 closure, allowing #38/#16/#10 to establish the secret-safe artifact prerequisites without a circular sequencing requirement. Other prerequisites and runtime safety gates remain mandatory. #19 stays OPEN until its full artifact, Pkl-free execution, target/outcome and Brine acceptance is met; foundation fixtures do not establish those features.
 
