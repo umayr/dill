@@ -180,8 +180,13 @@ non-transactional. No real-engine parity is inferred from mocked unit tests.
 ## Consumer fixtures
 
 [`internal/operation/testdata/manifest.json`](../internal/operation/testdata/manifest.json)
-versions the shared success, evaluator failure, unsupported-contract, and
-unsupported-operation fixtures. The fixture `runtime` names describe synthetic
+versions the shared fixtures: success (`success`), validation failure
+(`invalid-config`, `failure` for evaluator failure), changes (`plan-changes`),
+cancellation (`cancelled-deadline`, `cancelled-declined`,
+`cancelled-during-readiness`), partial failure (`readiness-failure` with
+`partial` effects, `stop-partial-unknown` with mixed `complete` and `unknown`
+resource effects), and the unsupported-contract and unsupported-operation
+rejections. The fixture `runtime` names describe synthetic
 test environments, not an execution payload. Consumers must validate the unique
 operation ID shape before normalizing it for golden comparisons. Dill tests
 compare complete result envelopes and exit codes. The separate manifest
@@ -189,6 +194,22 @@ compare complete result envelopes and exit codes. The separate manifest
 real Docker SDK over a synthetic qualified Unix socket, not a live daemon.
 These files are available for Brine consumers; no cross-repository consumer
 qualification is claimed.
+
+## Compatibility and deferred capabilities
+
+The versioned surface is the `dill.operation/1` result envelope, its fixed
+outcome/effects/error vocabularies, the operation and flag set listed by
+`operation-capabilities`, and the fixture manifest. A request without
+`--contract dill.operation/1`, or with any other contract string, operation,
+flag, or target form, is rejected before configuration evaluation or engine
+access with `invalid_input` and exit 2; nothing is downgraded or ignored. New
+optional features are added only through discovery (for example the qualified
+coordination feature) and are used only when a client opts in. A change to
+existing field meaning or required behavior needs a new contract string, and
+the old one is not silently upgraded. There is no migration path yet because
+there is only one contract. Not implemented: execution of a normalized
+artifact without Pkl, event or progress streams (the result is one terminal
+document), and Brine negotiation tests against these fixtures.
 
 ## Integration seam
 

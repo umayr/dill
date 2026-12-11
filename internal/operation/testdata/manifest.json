@@ -6,7 +6,14 @@
     "success.json",
     "failure.json",
     "unsupported-version.json",
-    "unsupported-operation.json"
+    "unsupported-operation.json",
+    "plan-changes.json",
+    "invalid-config.json",
+    "cancelled-deadline.json",
+    "cancelled-declined.json",
+    "cancelled-during-readiness.json",
+    "readiness-failure.json",
+    "stop-partial-unknown.json"
   ],
   "qualifiedFixtures": ["qualified-success.json", "qualified-cleanup-failure.json"],
   "scope": "CLI result summaries; synthetic test runtime and qualified Unix-socket Docker SDK fixture, not live engine conformance or Brine consumer evidence."
