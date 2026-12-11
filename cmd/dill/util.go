@@ -336,6 +336,11 @@ func loadEnvFile(path string) error {
 			continue
 		}
 		key = strings.TrimSpace(key)
+		// An env file is project-adjacent input; it must not choose the
+		// evaluator executable or trusted operator policy.
+		if key == "DILL_PKL_PATH" || key == "DILL_SECRET_POLICY" {
+			return fmt.Errorf("env file may not set %s", key)
+		}
 		val = strings.TrimSpace(val)
 		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') ||
 			(val[0] == '\'' && val[len(val)-1] == '\'')) {

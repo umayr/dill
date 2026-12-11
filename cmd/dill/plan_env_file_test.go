@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -33,5 +34,25 @@ func TestPlanDiffMissingEnvFileJSON(t *testing.T) {
 				t.Errorf("args=%v err=%v output=%q", args, err, out)
 			}
 		}
+	}
+}
+
+func TestEnvFileCannotSetOperatorOwnedSettings(t *testing.T) {
+	for _, key := range []string{"DILL_PKL_PATH", "DILL_SECRET_POLICY"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "")
+			os.Unsetenv(key)
+			path := filepath.Join(t.TempDir(), "project.env")
+			if err := os.WriteFile(path, []byte("SAFE=1\n"+key+"=/project/chosen\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := loadEnvFile(path)
+			if err == nil || !strings.Contains(err.Error(), key) {
+				t.Fatalf("env file set operator-owned setting: %v", err)
+			}
+			if v, ok := os.LookupEnv(key); ok {
+				t.Fatalf("%s leaked into process environment: %q", key, v)
+			}
+		})
 	}
 }

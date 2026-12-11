@@ -15,6 +15,9 @@ import (
 func TestUntrustedPklOutputRejectedBeforeEngine(t *testing.T) {
 	cases := []struct{ name, output, want string }{
 		{"config field", `{"config":{"services":{},"unsupported":true}}`, `unknown property "unsupported"`},
+		{"project engine socket", `{"config":{"services":{},"engineSocket":"unix:///project.sock"}}`, `unknown property "engineSocket"`},
+		{"project secret policy", `{"config":{"services":{},"secretPolicy":{"targets":[]}}}`, `unknown property "secretPolicy"`},
+		{"project provider path", `{"config":{"services":{},"providerPath":"/project/provider"}}`, `unknown property "providerPath"`},
 		{"service field", `{"config":{"services":{"app":{"image":"x","privilegedMode":true}}}}`, `unknown property "privilegedMode"`},
 		{"case variant", `{"config":{"services":{"app":{"image":"x","Image":"y"}}}}`, `unknown property "Image"`},
 		{"port field", `{"config":{"services":{"app":{"image":"x","ports":[{"target":80,"unsupported":true}]}}}}`, `unknown property "unsupported"`},

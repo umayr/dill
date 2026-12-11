@@ -142,6 +142,30 @@ flock. Acquisition requires a deadline and honors cancellation. Filesystem
 calls themselves are not deadline-bounded: the qualified local filesystem
 assumption matters. PID ages/timeouts never authorize stealing an active lock.
 
+## Guarantees and limits
+
+Within the qualified layout above, any number of `dill operation` processes
+(including a caller asserting `--coordination-source brine`) that share one state
+directory and reach one qualified daemon cannot mutate the same stack, or any
+shared container/network/volume name, concurrently; a loser fails with a
+bounded-deadline cancelled result and no effects. Stacks with disjoint
+inventories proceed independently (`TestQualifiedCLIAndBrineProcessContention`,
+`TestQualifiedDifferentStacksProceedAcrossProcesses`). A killed process leaves an
+in-progress/unknown record that blocks further mutation until inspected and
+acknowledged; nothing replays automatically (`TestQualifiedProcessDeathAfterDaemonEffectRequiresInspection`).
+The stack key is the exact engine stack label (case sensitive); `-f` spelling and
+socket/state-directory aliases do not change it.
+
+Unsupported, with failure mode: ordinary Dill commands, unqualified `dill
+operation`, the metadata-only protocol and external engine clients do not take
+these locks and can mutate concurrently without any error. Independent hosts or
+controllers with separate state directories do not exclude each other (no
+distributed lock); the state directory and daemon-ID assertion are trusted
+operator inputs and a wrong one silently splits the lock domain. Brine's local
+coordinated path is disabled, so no Brine caller is protected today. Remote
+engines, Podman and non-Linux hosts are rejected before any state or socket
+access.
+
 ## Durable reservations and terminal results
 
 See `internal/coordination/README.md` for library APIs and exact invariants.
