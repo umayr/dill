@@ -350,6 +350,7 @@ func TestOperationSharedFixtures(t *testing.T) {
 			var fixture struct {
 				Runtime      string           `json:"runtime"`
 				Args         []string         `json:"args"`
+				Stdin        string           `json:"stdin"`
 				ExpectedExit int              `json:"expectedExit"`
 				Expected     operation.Result `json:"expected"`
 			}
@@ -375,8 +376,11 @@ func TestOperationSharedFixtures(t *testing.T) {
 					configLoader = func(context.Context, string) (*config.DillConfig, error) {
 						return nil, &config.EvaluatorError{Err: errors.New("EVALUATOR_SENTINEL")}
 					}
+				case "valid":
+				default:
+					useGoldenRuntime(t, fixture.Runtime)
 				}
-				result, code, _ := captureOperation(t, "", fixture.Args)
+				result, code, _ := captureOperation(t, fixture.Stdin, fixture.Args)
 				if seenIDs[result.OperationID] {
 					t.Fatal("reused operation ID")
 				}
