@@ -244,6 +244,38 @@ func TestQualifiedCLIAndBrineProcessContention(t *testing.T) {
 		}
 	}
 }
+func TestQualifiedDifferentStacksProceedAcrossProcesses(t *testing.T) {
+	fixture := newCoordinatedDocker(t, true)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	target, err := coordination.Qualify(ctx, coordination.Qualification{Layout: coordination.NativeDockerLayout, Socket: fixture.socket, DaemonID: syntheticDaemon})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	state, err := coordination.Open(ctx, fixture.stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer state.Close()
+	held, err := state.Begin(ctx, target, "other", "brine", []coordination.ResourceInput{{Kind: "container", Name: "other_web", Action: "reconcile"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	args := append([]string{"operation"}, fixture.args("stop")...)
+	out, stderr, code := runCoordinationProcess(t, "operation", args...)
+	var result operation.Result
+	if json.Unmarshal([]byte(out), &result) != nil || code != 0 || stderr != "" || result.Outcome != "succeeded" {
+		t.Fatalf("different stack blocked by unrelated held stack: %s %s %d", out, stderr, code)
+	}
+	fixture.mu.Lock()
+	writes := fixture.writes
+	fixture.mu.Unlock()
+	if writes == 0 {
+		t.Fatal("independent stack did not mutate")
+	}
+}
 func TestQualifiedProcessDeathAfterDaemonEffectRequiresInspection(t *testing.T) {
 	fixture := newCoordinatedDocker(t, true)
 	fixture.mu.Lock()

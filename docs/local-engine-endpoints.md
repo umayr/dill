@@ -58,6 +58,20 @@ an explicit socket flag and a deliberate environment when embedding Dill. No new
 host-environment injection into Pkl is added, and no provider executable or safety
 policy can be configured by this endpoint option.
 
+Guarantee and limit: when every caller passes the same `--engine-socket` (or
+`DILL_ENGINE_SOCKET`), inspection, lifecycle, logs, exec, top and cp use that one
+socket regardless of `DOCKER_HOST`, `DOCKER_CONTEXT` or other process defaults.
+Without an explicit socket each process uses its own ambient default, so two
+processes with different defaults can reach different daemons; Dill does not detect this.
+The endpoint is a local socket path only. It is never remote-target evidence: the
+client filesystem and a socket spelling do not prove which daemon or host is behind
+it, and the qualified coordination mode accepts a target only after the daemon ID read
+over that connection matches the operator's assertion. Project Pkl cannot select an
+endpoint, evaluator path or secret policy (unknown properties are rejected), and
+`--env-file` refuses `DILL_PKL_PATH` and `DILL_SECRET_POLICY`. It can still set
+`DILL_ENGINE_SOCKET` as described above; named trusted contexts and provider
+bindings do not exist yet.
+
 Offline/config-only commands do not construct an engine and do not inspect or
 validate a selected endpoint (for example `images`, `config`, `validate`). `caps`
 remains static adapter information, not proof that a target supports a feature.
