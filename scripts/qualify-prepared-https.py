@@ -186,7 +186,8 @@ def main():
 
         def raw(path, data, code, journal=None):
             status, headers, body = request("POST", path, deploy, data, journal)
-            require(status == code, f"{path} gave {status}, expected {code}")
+            # Agent error bodies are fixed one-line messages without fixture values.
+            require(status == code, f"{path} gave {status}, expected {code}: " + (body[:120].decode("ascii", "replace").strip() if status >= 400 else ""))
             for v in env_values:
                 require(v.encode() not in body and v.encode() not in json.dumps(dict(headers)).encode(), "environment value left the host")
             return headers, body
