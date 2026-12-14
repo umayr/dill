@@ -58,7 +58,7 @@ Imported Compose stacks read their values with `read("env:NAME")` or `read?("env
 
 Each file must be an absolute clean path to a regular file (not a symlink) owned by the agent's user with no group or other permission bits, at most 1 MiB with values of at most 64 KiB. The agent checks it at startup and again, reading it fresh, for every operation that evaluates the stack: preview, apply, lifecycle actions, removal, prepared capture and broker requirements/apply. A stack with no file behaves as before.
 
-The format is dotenv, read by the same parser as `dill --env-file`: `KEY=VALUE` lines, `#` comments, one pair of surrounding quotes stripped. Keys must match `[A-Za-z_][A-Za-z0-9_]*`. A file that sets `DILL_*`, `PATH`, `HOME`, `LANG`, `LC_*`, `XDG_*`, `LD_*`, `DYLD_*` or `PKL_*` is rejected whole, with the key named at startup. Multi-line values do not fit this format; use file secrets for them, not env.
+The format is dotenv, read by the same parser as `dill --env-file`: `KEY=VALUE` lines, `#` comments, one pair of surrounding quotes stripped, and a repeated key keeps its first value. Keys must match `[A-Za-z_][A-Za-z0-9_]*`. A file that sets `DILL_*`, `PATH`, `HOME`, `LANG`, `LC_*`, `XDG_*`, `LD_*`, `DYLD_*` or `PKL_*` is rejected whole, with the key named at startup. Multi-line values do not fit this format; use file secrets for them, not env.
 
 An unreadable or invalid file fails the operation before any engine contact. The HTTPS client sees only the fixed message `operator environment file unavailable` (409 on previews) or the status error `ENV_FILE_UNAVAILABLE`; paths, keys and values are never returned or logged. A variable the file does not define and the Pkl does not default fails evaluation, so preview fails and nothing changes.
 
