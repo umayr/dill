@@ -260,3 +260,15 @@ func TestAgentRefusesBadEnvFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestStackEnvRepeatedKeyKeepsFirstValue(t *testing.T) {
+	p := writeEnvFile(t, t.TempDir(), "dup.env", "APP_TOKEN=first\nAPP_TOKEN=second\n", 0o600)
+	e := &stackEnvs{def: p}
+	env, err := e.child("web", []string{"DILL_PKL_PATH=/pkl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(env, "\n") != "APP_TOKEN=first\nDILL_PKL_PATH=/pkl" {
+		t.Fatalf("repeated key must keep its first value, as --env-file does: %q", env)
+	}
+}

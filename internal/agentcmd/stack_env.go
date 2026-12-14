@@ -108,8 +108,14 @@ func (e *stackEnvs) child(stack string, base []string) ([]string, error) {
 	if err != nil {
 		return nil, errEnvFile
 	}
+	// A repeated key keeps its first value, as the CLI's --env-file does.
 	out := make([]string, 0, len(pairs)+len(base))
+	seen := make(map[string]bool, len(pairs))
 	for _, kv := range pairs {
+		if seen[kv.Key] {
+			continue
+		}
+		seen[kv.Key] = true
 		out = append(out, kv.Key+"="+kv.Value)
 	}
 	return append(out, base...), nil
