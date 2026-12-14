@@ -334,6 +334,9 @@ def main():
             require(container() == [changed, new_image] and docker("network", "inspect", "--format", "{{.Id}}", stack) == net_id,
                     "restart, status or refused replay changed resource identity")
             print("prepared HTTPS: reviewed exact digest, replaced pinned image, recovered original request after restart, refused replay and missing journal")
+        except Exception:
+            print("TEMPDEBUG agent stderr: " + (root / "agent.stderr").read_text()[-1500:], flush=True)
+            raise
         finally:
             stop()
             for owner in (stack, fail_stack, env_stack, missing_stack):

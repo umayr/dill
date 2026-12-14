@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -294,6 +296,7 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil && !reserved {
+		fmt.Fprintf(os.Stderr, "TEMPDEBUG admission: %v\n", err)
 		http.Error(w, "deployment not admitted; review the target and check operation status", 409)
 		return
 	}
