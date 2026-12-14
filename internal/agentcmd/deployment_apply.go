@@ -6,10 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -270,7 +268,6 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	err := h.stages.WithVerifiedEntrypoint(verifyCtx, stage, manifest, func(path string) error {
 		plan, err := preview(verifyCtx, path, stack)
 		if err != nil || plan.SelectionDigest == nil || *plan.SelectionDigest != fields["selectionDigest"] || plan.Target == nil || !expected.Matches(plan.Resources) || verifyCtx.Err() != nil {
-			fmt.Fprintf(os.Stderr, "TEMPDEBUG verify: err=%v digestNil=%v same=%v matches=%v ctx=%v want=%s got=%v input=%v res=%+v\n", err, plan.SelectionDigest == nil, plan.SelectionDigest != nil && *plan.SelectionDigest == fields["selectionDigest"], expected.Matches(plan.Resources), verifyCtx.Err(), fields["selectionDigest"], tempStr(plan.SelectionDigest), tempStr(plan.InputDigest), plan.Resources)
 			return errOperationConflict
 		}
 		qualifiedTarget = plan.Target.QualifiedIdentityDigest
@@ -297,7 +294,6 @@ func (h *applyEndpoint) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil && !reserved {
-		fmt.Fprintf(os.Stderr, "TEMPDEBUG admission: %v\n", err)
 		http.Error(w, "deployment not admitted; review the target and check operation status", 409)
 		return
 	}
@@ -383,11 +379,4 @@ func cliApplyFor(lifecycle, exe, pkl, socket, daemon, state string, envs *stackE
 			return unknown, nil
 		}
 	}
-}
-
-func tempStr(p *string) string {
-	if p == nil {
-		return "<nil>"
-	}
-	return *p
 }

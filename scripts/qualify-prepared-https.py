@@ -268,8 +268,6 @@ def main():
 
             env_src = upload(old_ref, env_stack, env_extra)
             view = env_preview(env_src, "create")
-            view2 = env_preview(env_src, "create")
-            print("TEMPDEBUG digests", view["selectionDigest"], view["inputDigest"], view["resources"], flush=True)
             require(env_apply(env_src, view, "create")["state"] == "succeeded", "env stack create failed")
             env_id, env_seen = env_container()
             require(env_seen == ["APP_TOKEN=" + env_values[0]], "container did not receive the env file value")
@@ -282,8 +280,7 @@ def main():
             require(env_action(stale) == "recreate" and stale["selectionDigest"] != view["selectionDigest"], "rotated env value did not change the plan")
             # The file changing after the preview invalidates the reviewed digest.
             env_file.write_text(f"QUAL_TOKEN={env_values[2]}\n", encoding="ascii")
-            refused = env_apply(env_src, stale, "update")
-            require(refused["state"] == "failed" and refused["effects"] == "none", "apply accepted a preview from before the env file changed")
+            raw("/v1/deploy/journal-apply", env_src | {"selectionDigest": stale["selectionDigest"], "requestId": secrets.token_hex(16), "confirm": "update"}, 409, journal)
             require(env_container() == (env_id, ["APP_TOKEN=" + env_values[0]]), "refused apply changed the container")
             fresh = env_preview(env_src, "update")
             require(env_apply(env_src, fresh, "update")["state"] == "succeeded", "rotation apply failed")
@@ -336,9 +333,6 @@ def main():
             require(container() == [changed, new_image] and docker("network", "inspect", "--format", "{{.Id}}", stack) == net_id,
                     "restart, status or refused replay changed resource identity")
             print("prepared HTTPS: reviewed exact digest, replaced pinned image, recovered original request after restart, refused replay and missing journal")
-        except Exception:
-            print("TEMPDEBUG agent stderr: " + (root / "agent.stderr").read_text()[-1500:], flush=True)
-            raise
         finally:
             stop()
             for owner in (stack, fail_stack, env_stack, missing_stack):
