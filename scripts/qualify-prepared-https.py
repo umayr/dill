@@ -269,7 +269,7 @@ def main():
             env_src = upload(old_ref, env_stack, env_extra)
             view = env_preview(env_src, "create")
             view2 = env_preview(env_src, "create")
-            print("TEMPDEBUG digests", {k: (view[k] == view2[k]) for k in view}, flush=True)
+            print("TEMPDEBUG digests", view["selectionDigest"], view["inputDigest"], view["resources"], flush=True)
             require(env_apply(env_src, view, "create")["state"] == "succeeded", "env stack create failed")
             env_id, env_seen = env_container()
             require(env_seen == ["APP_TOKEN=" + env_values[0]], "container did not receive the env file value")
