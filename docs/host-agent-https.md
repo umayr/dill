@@ -17,6 +17,7 @@ Provision an independent random 32-byte deploy credential out of band. Never rep
 | Credential | Grant | HTTPS method and route |
 | --- | --- | --- |
 | Monitor | built-in monitor | `POST /v1/session`, `/v1/inventory`, `/v1/inspect`, `/v1/logs`; `GET /v1/capabilities` |
+| Monitor | built-in monitor, host opt-in only | `POST /v1/monitor/capabilities`, `/v1/monitor/metrics` ([signed aggregate](monitor-aggregate-v1.md)); absent otherwise (no binary wires the opt-in yet) and never listed by `GET /v1/capabilities` |
 | Deploy | `stage` | `POST /v1/snapshots` |
 | Deploy | `manifest` | `GET /v1/snapshots/{id}` |
 | Deploy | `preview` | `POST /v1/deploy/preview` |

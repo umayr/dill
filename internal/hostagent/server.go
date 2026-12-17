@@ -46,6 +46,8 @@ type Config struct {
 	LogsBackend                        LogsBackend
 	ContainerMemory                    ContainerMemoryBackend
 	ContainerMetrics                   ContainerMetricsBackend
+	// AggregateMetrics enables the signed aggregate monitor routes; nil keeps them absent.
+	AggregateMetrics AggregateBackend
 }
 type Server struct {
 	c                      Config
@@ -58,6 +60,7 @@ type Server struct {
 	streams                chan struct{}
 	operations             chan struct{}
 	memory                 chan struct{}
+	aggregate              aggregateState
 }
 
 func New(c Config) (*Server, error) {
@@ -85,7 +88,7 @@ func New(c Config) (*Server, error) {
 	}
 	pub := c.PrivateKey.Public().(ed25519.PublicKey)
 	h := sha256.Sum256(pub)
-	s := &Server{c: c, epoch: raw.EncodeToString(epoch), agentID: hex.EncodeToString(h[:]), public: raw.EncodeToString(pub), nonces: make(map[string]int64), streams: make(chan struct{}, 2), operations: make(chan struct{}, 16), memory: make(chan struct{}, 1)}
+	s := &Server{c: c, epoch: raw.EncodeToString(epoch), agentID: hex.EncodeToString(h[:]), public: raw.EncodeToString(pub), nonces: make(map[string]int64), streams: make(chan struct{}, 2), operations: make(chan struct{}, 16), memory: make(chan struct{}, 1), aggregate: aggregateState{active: make(chan struct{}, 1), now: time.Now}}
 	if _, err := io.ReadFull(rand.Reader, s.cursorKey[:]); err != nil {
 		return nil, err
 	}
@@ -163,6 +166,10 @@ func fail(w http.ResponseWriter, id string, status int, code, msg string, retry 
 	reply(w, id, status, nil, code, msg, retry)
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if (r.URL.Path == MonitorCapabilitiesPath || r.URL.Path == MonitorMetricsPath) && r.Method == http.MethodPost && s.AggregateMetricsEnabled() {
+		s.monitorAggregate(w, r)
+		return
+	}
 	if r.URL.Path != "/v1/logs" {
 		select {
 		case s.operations <- struct{}{}:
