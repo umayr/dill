@@ -74,6 +74,13 @@ func unavailable(t *testing.T, s metricsmodel.Snapshot, err error) {
 	}
 }
 
+func bindingLost(t *testing.T, s metricsmodel.Snapshot, err error) {
+	t.Helper()
+	if s != (metricsmodel.Snapshot{}) || err != ErrDaemonUnverified {
+		t.Fatalf("expected zero snapshot and ErrDaemonUnverified, got %v (%v)", s, err)
+	}
+}
+
 func checkMeasurements(t *testing.T, s metricsmodel.Snapshot, hostOK bool, count, usage metricsmodel.UintReading) {
 	t.Helper()
 	if total, avail, ok := s.HostMemoryBytes(); ok != hostOK || (ok && (total != 100*1024 || avail != 20*1024)) {
@@ -125,7 +132,7 @@ func TestCollectFreshAndIndependent(t *testing.T) {
 	checkMeasurements(t, collect(t, c), false, reading(1), reading(42))
 	checkMeasurements(t, collect(t, c), true, metricsmodel.UintReading{}, metricsmodel.UintReading{})
 	s, err := c.Collect(context.Background(), daemonID)
-	unavailable(t, s, err)
+	bindingLost(t, s, err)
 	checkMeasurements(t, first, true, reading(1), reading(42))
 	if verifies != 4 || samples != 2 {
 		t.Fatalf("verification calls = %d, sample calls = %d", verifies, samples)
@@ -283,7 +290,7 @@ func TestBindingLossInvalidatesIndependentHost(t *testing.T) {
 		},
 	})
 	s, err := c.Collect(context.Background(), daemonID)
-	unavailable(t, s, err)
+	bindingLost(t, s, err)
 }
 
 func TestCallDeadlineWithholdsLateSourceButAllowsIndependentEvidence(t *testing.T) {
@@ -503,4 +510,58 @@ func TestMissingOrCanceledEnrollmentDoesNoWork(t *testing.T) {
 	cancel()
 	s, err = c.Collect(ctx, daemonID)
 	unavailable(t, s, err)
+}
+
+func TestFinalRelistGuardsTheSampledSet(t *testing.T) {
+	stopped := owned(2)
+	stopped.State = metricsmodel.StateStopped
+	swapped := owned(3)
+	for name, tc := range map[string]struct {
+		second func(context.Context, ReadBudget, int) (Inventory, error)
+		count  metricsmodel.UintReading
+		sum    metricsmodel.UintReading
+	}{
+		"same set":           {inventory(owned(1), owned(2)), reading(2), reading(84)},
+		"same set reordered": {inventory(owned(2), owned(1)), reading(2), reading(84)},
+		"same count, new ID": {inventory(owned(1), swapped), reading(2), metricsmodel.UintReading{}},
+		"one stopped":        {inventory(owned(1), stopped), metricsmodel.UintReading{}, metricsmodel.UintReading{}},
+		"one added":          {inventory(owned(1), owned(2), swapped), metricsmodel.UintReading{}, metricsmodel.UintReading{}},
+		"not exhaustive": {func(context.Context, ReadBudget, int) (Inventory, error) {
+			return Inventory{SourceTime: current()}, nil
+		}, metricsmodel.UintReading{}, metricsmodel.UintReading{}},
+		"failed":       {func(context.Context, ReadBudget, int) (Inventory, error) { return Inventory{}, errors.New("x") }, metricsmodel.UintReading{}, metricsmodel.UintReading{}},
+		"duplicate ID": {inventory(owned(1), owned(1)), metricsmodel.UintReading{}, metricsmodel.UintReading{}},
+		"stale source time": {func(context.Context, ReadBudget, int) (Inventory, error) {
+			return Inventory{Exhaustive: true, SourceTime: metricsmodel.SourceTime{At: time.Now().Add(-time.Minute), Verified: true}, Candidates: []metricsmodel.ContainerIdentity{owned(1), owned(2)}}, nil
+		}, metricsmodel.UintReading{}, metricsmodel.UintReading{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lists := 0
+			first := inventory(owned(1), owned(2))
+			c := collector(t, BoundSources{Host: host, MemoryCallLimit: 1, Memory: memory,
+				Inventory: func(ctx context.Context, b ReadBudget, n int) (Inventory, error) {
+					lists++
+					if lists == 2 {
+						return tc.second(ctx, b, n)
+					}
+					return first(ctx, b, n)
+				}})
+			checkMeasurements(t, collect(t, c), true, tc.count, tc.sum)
+			if lists != 2 {
+				t.Fatalf("inventory listed %d times, want 2", lists)
+			}
+		})
+	}
+}
+
+func TestNoRelistWithoutSampling(t *testing.T) {
+	lists := 0
+	c := collector(t, BoundSources{Host: host, Inventory: func(ctx context.Context, b ReadBudget, n int) (Inventory, error) {
+		lists++
+		return inventory(owned(1))(ctx, b, n)
+	}})
+	checkMeasurements(t, collect(t, c), true, reading(1), metricsmodel.UintReading{})
+	if lists != 1 {
+		t.Fatalf("listed %d times without samples", lists)
+	}
 }

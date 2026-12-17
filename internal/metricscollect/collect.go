@@ -19,11 +19,12 @@ const (
 	MaxSamples         = 20
 	MaxUpstreamBytes   = 4 << 20
 	// MaxUpstreamCalls allows one verification operation, one host open/read,
-	// one exhaustive inventory request, and up to 20 one-shot samples in
-	// the single-operation best case. Extra version, binding, pagination,
+	// two exhaustive inventory requests (one before sampling and one after, to
+	// detect a changed eligible set), and up to 20 one-shot samples in the
+	// single-operation best case. Extra version, binding, pagination,
 	// or incarnation-proof requests consume the same allowance and reduce
 	// what fits. No retry or request outside Do is permitted.
-	MaxUpstreamCalls = 3 + MaxSamples
+	MaxUpstreamCalls = 4 + MaxSamples
 )
 
 var (
@@ -92,11 +93,13 @@ type Collector struct {
 
 func New(verify VerifyDaemon) *Collector { return &Collector{verify: verify} }
 
-// Collect returns only a usable immutable snapshot or a generic error. There
+// Collect returns only a usable immutable snapshot or a generic error.
+// A source that reported a lost daemon binding yields ErrDaemonUnverified so
+// the transport can report a binding change rather than plain unavailability. There
 // is no renderer or transport dependency. expectedDaemonID must come from
 // trusted enrollment configuration, never an HTTP request or the daemon's
 // self-report. An already canceled context returns ErrUnavailable, not ErrBusy.
-// Sources run serially (at most 23 invocations, one in flight). Deadlines
+// Sources run serially (at most 24 invocations, one in flight). Deadlines
 // disqualify late results but cannot interrupt a noncooperative callback:
 // Collect waits without spawning goroutines or releasing admission early.
 func (c *Collector) Collect(ctx context.Context, expectedDaemonID string) (metricsmodel.Snapshot, error) {
@@ -118,6 +121,9 @@ func (c *Collector) Collect(ctx context.Context, expectedDaemonID string) (metri
 	o := a.observe(c.verify, expectedDaemonID)
 	o.EndedAt = time.Now()
 	o.AcquisitionComplete = a.live(o.EndedAt)
+	if a.bindingLost {
+		return unavailable, ErrDaemonUnverified
+	}
 	snapshot := metricsmodel.Compute(o)
 	if !a.live(time.Now()) || !snapshot.Usable() {
 		return unavailable, ErrUnavailable
@@ -234,7 +240,8 @@ func (a *acquisition) containers(sources BoundSources) metricsmodel.ContainerObs
 	}
 	// Require the entire sample set to fit its qualified worst case. Use
 	// division so even an oversized declared limit cannot overflow.
-	if eligible > MaxSamples || missingIncarnation || sources.Memory == nil || sources.MemoryCallLimit <= 0 || eligible > a.upstream.callsLeft/sources.MemoryCallLimit {
+	// One call is reserved for the final inventory that checks the set again.
+	if eligible > MaxSamples || missingIncarnation || sources.Memory == nil || sources.MemoryCallLimit <= 0 || eligible == 0 || eligible > (a.upstream.callsLeft-1)/sources.MemoryCallLimit {
 		return out // Count remains known; the whole set cannot be measured.
 	}
 	for i, row := range out.Candidates {
@@ -255,5 +262,68 @@ func (a *acquisition) containers(sources BoundSources) metricsmodel.ContainerObs
 			break
 		}
 	}
+	return a.recheck(sources, out)
+}
+
+// recheck lists the inventory a second time after sampling. Identity is the
+// container ID, so the sum is kept only if the eligible set (running Dill-owned
+// IDs) is unchanged. If the two lists still agree on the eligible count the
+// count survives without the sum; a failed or disagreeing second list leaves
+// neither, because the count would rest on one unconfirmed list.
+func (a *acquisition) recheck(sources BoundSources, out metricsmodel.ContainerObservation) metricsmodel.ContainerObservation {
+	again, ended, ok := call(a, func(ctx context.Context, budget ReadBudget) (Inventory, error) {
+		return sources.Inventory(ctx, budget, MaxCandidates)
+	})
+	if !ok || !again.Exhaustive || len(again.Candidates) > MaxCandidates || !a.current(again.SourceTime, ended) {
+		return metricsmodel.ContainerObservation{}
+	}
+	before, okBefore := eligibleSet(identities(out.Candidates))
+	after, okAfter := eligibleSet(again.Candidates)
+	if !okBefore || !okAfter || len(before) != len(after) {
+		return metricsmodel.ContainerObservation{}
+	}
+	for id := range before {
+		if _, same := after[id]; !same {
+			for i := range out.Candidates {
+				out.Candidates[i].Memory = metricsmodel.ContainerMemoryObservation{}
+			}
+			return out
+		}
+	}
 	return out
+}
+
+func identities(rows []metricsmodel.ContainerCandidate) []metricsmodel.ContainerIdentity {
+	ids := make([]metricsmodel.ContainerIdentity, len(rows))
+	for i, row := range rows {
+		ids[i] = row.Identity
+	}
+	return ids
+}
+
+// eligibleSet validates a whole listing and returns its running Dill-owned IDs.
+func eligibleSet(list []metricsmodel.ContainerIdentity) (map[string]struct{}, bool) {
+	seen := make(map[string]struct{}, len(list))
+	eligible := make(map[string]struct{})
+	for _, id := range list {
+		if _, dup := seen[id.ID]; dup || id.ID == "" {
+			return nil, false
+		}
+		seen[id.ID] = struct{}{}
+		switch id.State {
+		case metricsmodel.StateStopped:
+			continue
+		case metricsmodel.StateRunning:
+		default:
+			return nil, false
+		}
+		switch id.Ownership {
+		case metricsmodel.OwnershipDill:
+			eligible[id.ID] = struct{}{}
+		case metricsmodel.OwnershipNotOwned:
+		default:
+			return nil, false
+		}
+	}
+	return eligible, true
 }

@@ -44,7 +44,7 @@ func TestCallBudgetCancellationBeforeAndAfterAdmission(t *testing.T) {
 func TestSharedCallBudgetFullScrapeAndOverspend(t *testing.T) {
 	for _, mode := range []string{"exact", "extra_binding_read", "declared_double_cost", "unknown_cost", "extra_final_sample_read"} {
 		t.Run(mode, func(t *testing.T) {
-			var attempts, starts int
+			var attempts, starts, lists int
 			ids := make([]metricsmodel.ContainerIdentity, MaxSamples)
 			for i := range ids {
 				ids[i] = owned(i)
@@ -69,26 +69,27 @@ func TestSharedCallBudgetFullScrapeAndOverspend(t *testing.T) {
 					limit = 0
 				}
 				return BoundSources{
-					Host: newHostMemorySource(true, func(context.Context) (io.ReadCloser, error) {
+					Host: NewHostMemorySource(true, func(context.Context) (io.ReadCloser, error) {
 						attempts++
 						starts++
 						return io.NopCloser(strings.NewReader(goodMeminfo)), nil
 					}),
 					Inventory: func(ctx context.Context, b ReadBudget, limit int) (Inventory, error) {
+						lists++
 						if err := operation(b); err != nil {
 							return Inventory{}, err
+						}
+						if lists == 2 && mode == "extra_final_sample_read" {
+							// The final re-list is the last permitted call; one more is refused.
+							if err := operation(b); err != ErrCallBudget {
+								t.Fatalf("extra final list attempt err=%v, want ErrCallBudget", err)
+							}
 						}
 						return inventory(ids...)(ctx, b, limit)
 					},
 					MemoryCallLimit: limit, Memory: func(ctx context.Context, b ReadBudget, id metricsmodel.ContainerIdentity) (metricsmodel.ContainerMemoryObservation, error) {
 						if err := operation(b); err != nil {
 							t.Fatalf("unexpected budget refusal: %v", err)
-						}
-						if id == ids[len(ids)-1] && mode == "extra_final_sample_read" {
-							if err := operation(b); err != ErrCallBudget {
-								t.Fatalf("extra sample attempt err=%v, want ErrCallBudget", err)
-							}
-							// Even swallowing the error cannot preserve the valid host.
 						}
 						return memory(ctx, b, id)
 					},
