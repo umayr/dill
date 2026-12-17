@@ -21,7 +21,7 @@ type monitorCandidateFields struct {
 	generation                                uint64
 }
 
-// Independent test-only producer encoding from docs/design/brine-signed-monitor-aggregate-v1.md.
+// Independent test-only producer encoding from docs/monitor-aggregate-v1.md.
 // Do not call stock Dill encoding helpers or derive any field from the golden preimage.
 func monitorCandidatePreimage(f monitorCandidateFields, body []byte) []byte {
 	appendString := func(out []byte, s string) []byte {

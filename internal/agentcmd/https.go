@@ -51,6 +51,8 @@ var httpsRoutes = [...]struct {
 	{http.MethodPost, "/v1/logs", monitorGrant, httpsMonitor},
 	{http.MethodPost, hostagent.ContainerMemoryPath, monitorGrant, httpsMonitor},
 	{http.MethodPost, hostagent.ContainerMetricsPath, monitorGrant, httpsMonitor},
+	{http.MethodPost, hostagent.MonitorCapabilitiesPath, monitorGrant, httpsMonitor},
+	{http.MethodPost, hostagent.MonitorMetricsPath, monitorGrant, httpsMonitor},
 	{http.MethodPost, "/v1/snapshots", "stage", httpsStaging},
 	{http.MethodGet, "/v1/snapshots/", "manifest", httpsStaging},
 	{http.MethodPost, "/v1/deploy/preview", "preview", httpsPreview},
@@ -116,6 +118,11 @@ func authenticatedHTTPS(monitor, staging, preview, apply http.Handler, monitorTo
 				}
 				handler := backends[route.backend]
 				if handler == nil || route.backend != httpsMonitor && !deployEnabled {
+					break
+				}
+				// Absent, not forbidden, unless the host opted in: a deploy
+				// credential must not learn whether the routes exist.
+				if aggregatePath(route.path) && !monitorAggregateEnabled(handler) {
 					break
 				}
 				allowed := false

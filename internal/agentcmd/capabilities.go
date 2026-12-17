@@ -18,6 +18,15 @@ func monitorMetricsEnabled(handler http.Handler) bool {
 	return ok && s != nil && s.ContainerMetricsEnabled()
 }
 
+func monitorAggregateEnabled(handler http.Handler) bool {
+	s, ok := handler.(*hostagent.Server)
+	return ok && s != nil && s.AggregateMetricsEnabled()
+}
+
+func aggregatePath(path string) bool {
+	return path == hostagent.MonitorCapabilitiesPath || path == hostagent.MonitorMetricsPath
+}
+
 // This metadata document describes configured routes, not execution outcomes or
 // authority granted to its reader. Monitor and deployment credentials stay separate.
 func writeHTTPSCapabilities(w http.ResponseWriter, backends []http.Handler, deployEnabled bool, grants httpsDeployGrants) {
