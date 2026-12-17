@@ -198,7 +198,11 @@ func jsonDepth(b []byte) int {
 // credential; nothing here collects before every check below passes.
 func (s *Server) monitorAggregate(w http.ResponseWriter, r *http.Request) {
 	controller := http.NewResponseController(w)
-	_ = controller.SetReadDeadline(time.Now().Add(aggregateRequestCap))
+	// One absolute deadline covers reading, admission and collection.
+	deadline := time.Now().Add(aggregateRequestCap)
+	_ = controller.SetReadDeadline(deadline)
+	ctx, cancel := context.WithDeadline(r.Context(), deadline)
+	defer cancel()
 	id := ""
 	if v := r.Header.Values("X-Request-Id"); len(v) == 1 && requestID.MatchString(v[0]) {
 		id = v[0]
@@ -231,7 +235,16 @@ func (s *Server) monitorAggregate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, aggregateRequestMax+1))
+	if ctx.Err() != nil {
+		fail(503, "OBSERVATION_UNAVAILABLE")
+		return
+	}
 	if err != nil || int64(len(body)) != r.ContentLength {
+		fail(400, "INVALID_REQUEST")
+		return
+	}
+	// The contract needs no escapes; rejecting them keeps accepted bytes canonical.
+	if bytes.IndexByte(body, '\\') >= 0 {
 		fail(400, "INVALID_REQUEST")
 		return
 	}
@@ -292,9 +305,27 @@ func (s *Server) monitorAggregate(w http.ResponseWriter, r *http.Request) {
 		Capabilities []string `json:"capabilities"`
 	}{[]string{AggregateCapability}}
 	if !discover {
-		ctx, cancel := context.WithTimeout(r.Context(), aggregateRequestCap)
-		defer cancel()
-		snapshot, err := s.c.AggregateMetrics(ctx)
+		// Wait only until the deadline: a backend that ignores cancellation
+		// cannot hold the slot, and a late result is never used. The stray call
+		// finishes in the background under the collector's own call budget and
+		// admission, so a new sample meanwhile gets BUSY from the collector.
+		type outcome struct {
+			snapshot metricsmodel.Snapshot
+			err      error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			snapshot, err := s.c.AggregateMetrics(ctx)
+			done <- outcome{snapshot, err}
+		}()
+		var snapshot metricsmodel.Snapshot
+		select {
+		case o := <-done:
+			snapshot, err = o.snapshot, o.err
+		case <-ctx.Done():
+			fail(503, "OBSERVATION_UNAVAILABLE")
+			return
+		}
 		switch {
 		case errors.Is(err, metricscollect.ErrBusy):
 			// A refused attempt does not move the start marker.
