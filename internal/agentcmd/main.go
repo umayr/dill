@@ -200,6 +200,7 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool, execut
 	preparedStore := fs.String("https-prepared-store", "", "opt-in existing private prepared candidate store; requires explicit candidate grants")
 	brokerProfile := fs.String("https-broker-profile", "", "private broker operator profile bound to the existing Docker monitor enrollment")
 	brokerStore := fs.String("https-broker-store", "", "opt-in existing qualified Linux broker generation store; requires checked apply and explicit broker deploy grants")
+	aggregateMetrics := fs.Bool("monitor-aggregate-metrics", false, "opt in to the signed host/aggregate memory routes for the monitor credential (native Linux Docker only; default off)")
 	engine := fs.String("engine-socket", "", "absolute Docker Unix socket path")
 	engineID := fs.String("engine-id", "", "enrolled engine UUID")
 	daemon := fs.String("daemon-id", "", "enrolled Docker daemon ID")
@@ -208,6 +209,9 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool, execut
 	revealKey := fs.String("reveal-public-key", "", "optional enrolled Brine Ed25519 public key, hex")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *aggregateMetrics && *httpsListen == "" {
+		return errors.New("--monitor-aggregate-metrics requires --https-listen; the Unix listener never serves it")
 	}
 	if (*stagingRoot == "") != (*stagingCatalog == "") || (*stagingRoot != "" && *httpsListen == "") {
 		return errors.New("snapshot staging requires HTTPS and both private staging and catalog roots")
@@ -354,6 +358,9 @@ func serveAgent(args []string, out, diagnostics io.Writer, combined bool, execut
 	}
 	if *httpsListen != "" {
 		configureMonitorMemory(&cfg, *engine)
+		if *aggregateMetrics {
+			configureMonitorAggregate(&cfg, *engine, diagnostics)
+		}
 	}
 	server, err := hostagent.New(cfg)
 	if err != nil {

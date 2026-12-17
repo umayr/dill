@@ -23,16 +23,17 @@ const daemon = "synthetic-daemon"
 func cid(i int) string { return fmt.Sprintf("%064x", i+1) }
 
 type fakeDocker struct {
-	mu       sync.Mutex
-	version  string
-	id       string
-	rows     [][]map[string]any // successive list replies; the last repeats
-	lists    int
-	requests []string
-	conns    int
-	usage    uint64
-	statsID  func(string) string
-	readAge  time.Duration
+	mu        sync.Mutex
+	version   string
+	id        string
+	rows      [][]map[string]any // successive list replies; the last repeats
+	lists     int
+	requests  []string
+	conns     int
+	usage     uint64
+	statsID   func(string) string
+	readAge   time.Duration
+	listDelay time.Duration
 }
 
 func (f *fakeDocker) handler() http.Handler {
@@ -45,6 +46,11 @@ func (f *fakeDocker) handler() http.Handler {
 			w.Header().Set("Api-Version", f.version)
 			_ = json.NewEncoder(w).Encode(map[string]string{"ID": f.id})
 		case r.URL.Path == "/containers/json":
+			if f.listDelay > 0 {
+				f.mu.Unlock()
+				time.Sleep(f.listDelay)
+				f.mu.Lock()
+			}
 			i := min(f.lists, len(f.rows)-1)
 			f.lists++
 			_ = json.NewEncoder(w).Encode(f.rows[i])
@@ -332,5 +338,24 @@ func TestNoReconnect(t *testing.T) {
 	_, err := b.get(context.Background(), metricscollect.ReadBudget{}, "/info", 10, &v)
 	if !errors.Is(err, metricscollect.ErrDaemonUnverified) {
 		t.Fatal(err)
+	}
+}
+
+// A daemon that stalls cannot hold the collector past its per-call and overall
+// ceilings: the request context is honored and the late reply is never used.
+func TestStalledDaemonIsBounded(t *testing.T) {
+	e := setup(t, two())
+	e.fake.listDelay = 3 * time.Second
+	start := time.Now()
+	s, err := e.collect(t)
+	elapsed := time.Since(start)
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("collection held for %v", elapsed)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host, count, sum := u(t, s); !host || count.Present || sum.Present {
+		t.Fatalf("host=%v count=%+v sum=%+v", host, count, sum)
 	}
 }
