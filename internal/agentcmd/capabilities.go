@@ -42,9 +42,6 @@ func writeHTTPSCapabilities(w http.ResponseWriter, backends []http.Handler, depl
 	if monitorMetricsEnabled(backends[httpsMonitor]) {
 		monitor = append(monitor, hostagent.ContainerMetricsCapability)
 	}
-	if s, ok := backends[httpsMonitor].(*hostagent.Server); ok && s != nil && s.InventoryRestartCountEnabled() {
-		monitor = append(monitor, hostagent.InventoryRestartCountCapability)
-	}
 	sort.Strings(monitor)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")

@@ -1,13 +1,11 @@
 package agentcmd
 
 import (
-	"crypto/ed25519"
 	"encoding/json"
-	"github.com/umayr/dill/internal/hostagent"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
-	"strings"
 	"testing"
 )
 
@@ -57,34 +55,23 @@ func TestHTTPSCapabilitiesDoNotInferDeployFromMonitor(t *testing.T) {
 	}
 }
 
-func TestHTTPSCapabilitiesAdvertiseInventoryRestartCount(t *testing.T) {
-	backend := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("backend invoked") })
-	for _, tc := range []struct {
-		inventory hostagent.InventoryBackend
-		want      bool
-	}{{nil, false}, {dockerIdentity{}, true}} {
-		s, err := hostagent.New(hostagent.Config{EngineID: "11111111-1111-4111-8111-111111111111", Generation: 1, EngineKind: "docker", EngineSocket: "unix:///engine", DaemonID: "daemon", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: dockerIdentity{}, InventoryBackend: tc.inventory})
-		if err != nil {
-			t.Fatal(err)
-		}
-		handler := authenticatedHTTPS(s, backend, nil, nil, "synthetic-monitor", "synthetic-deployer", httpsDeployGrants{})
-		for _, auth := range []string{"Bearer synthetic-deployer", ""} {
-			req := httptest.NewRequest("GET", "https://target/v1/capabilities", nil)
-			if auth != "" {
-				req.Header.Set("Authorization", auth)
-			}
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, req)
-			if w.Code == 200 || strings.Contains(w.Body.String(), hostagent.InventoryRestartCountCapability) {
-				t.Fatal("capabilities readable without the monitor credential", w.Code)
-			}
-		}
-		req := httptest.NewRequest("GET", "https://target/v1/capabilities", nil)
-		req.Header.Set("Authorization", "Bearer synthetic-monitor")
-		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, req)
-		if got := strings.Contains(w.Body.String(), `"inventory-restart-count-v1"`); w.Code != 200 || got != tc.want {
-			t.Fatal(tc.want, w.Code, w.Body.String())
-		}
+// Released Brine rejects a capabilities document with more than 32 entries
+// (monitor plus deployment_grants), and an all-grants agent already lists 32.
+// Do not add capability strings: new features must be discovered by trying the
+// request (see "Inventory restart counts" in docs/host-agent-https.md).
+func TestAllGrantsCapabilitiesStayWithinClientLimit(t *testing.T) {
+	b, err := os.ReadFile("../../testdata/golden/agent-capabilities/all-grants.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Monitor    []string `json:"monitor"`
+		Deployment []string `json:"deployment_grants"`
+	}
+	if json.Unmarshal(b, &doc) != nil {
+		t.Fatal("bad golden")
+	}
+	if n := len(doc.Monitor) + len(doc.Deployment); n != 32 {
+		t.Fatalf("all-grants lists %d capability entries, want exactly 32: released clients reject more than 32, so do not add capability strings; use the try-and-fall-back rule in docs/host-agent-https.md", n)
 	}
 }

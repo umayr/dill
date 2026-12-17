@@ -32,9 +32,9 @@ type InventoryContainer struct {
 	RestartCount *uint64
 }
 
-// InventoryRestartCountCapability is advertised only for backends that report
-// RestartCount. Clients opt in per request with "restartCount": true.
-const InventoryRestartCountCapability = "inventory-restart-count-v1"
+// Clients opt in per request with "restartCount": true. This is deliberately
+// not a capability string: released clients reject a capabilities document with
+// more than 32 entries and an all-grants agent already lists exactly 32.
 
 // RestartCountBackend is implemented by an InventoryBackend whose
 // InventoryInspect fills InventoryContainer.RestartCount when available.

@@ -10,22 +10,22 @@ Run one agent per Docker target. The standard `dill` binary includes `dill agent
 
 `GET /v1/capabilities` requires the monitor bearer over HTTPS and returns `schema: dill.agent.capabilities.v1`, a `monitor` operation-name array and a separate `deployment_grants` array. Deployment entries require both an active configured backend and an explicit host grant; disabled backends are never advertised. Entries are metadata, not authorization: this route does not enable staging, invoke an engine, expose credentials, or let a monitor bearer use deployment routes. A deploy bearer cannot read the monitor document. The report describes configured routes, not successful workload execution or independent daemon capabilities. No endpoint is probed by executing an operation.
 
-## Inventory restart counts (`inventory-restart-count-v1`)
+## Inventory restart counts
 
-The monitor capability `inventory-restart-count-v1` is advertised only when the agent's inventory backend reads the engine's own `RestartCount` (the Docker backend, which also serves Podman through the Docker-compatible API). Capability absence means unsupported, never zero.
-
-Opt-in is per request. `POST /v1/inventory` normally accepts exactly `cursor` and `limit`. A client may add one more member, `"restartCount": true` (only the literal `true`; `false`, `null` or any other value is `400 INVALID_REQUEST`). Only then does each item gain a `restartCount` member after `image`:
+`POST /v1/inventory` normally accepts exactly `cursor` and `limit`. A client may add one more member, `"restartCount": true` (only the literal `true`; `false`, `null` or any other value is `400 INVALID_REQUEST`). Only then does each item gain a `restartCount` member after `image`:
 
 ```json
 {"id":"...","name":"demo_web","stack":"demo","service":"web","state":"running","image":"example/web:1","restartCount":0}
 ```
 
-- `restartCount` is a non-negative integer no larger than 2^53-1, copied from the engine's `RestartCount`. `0` is a measured zero.
+- `restartCount` is a non-negative integer no larger than 2^53-1, copied from the engine's `RestartCount` (Docker, and Podman through the Docker-compatible API). `0` is a measured zero.
 - `null` means the engine did not report a valid value for that container (absent, null, negative, fractional, non-numeric or out of range). It is never converted to zero. Treat it as unavailable.
-- A request without `restartCount` gets exactly the previous response bytes, whether or not the agent supports the capability, so an existing strict client is unaffected. Sending `restartCount` to an agent that does not advertise the capability returns `501 UNSUPPORTED` (an older agent returns `400` for the unknown member); check the capability first.
+- A request without `restartCount` gets exactly the previous response bytes, so an existing strict client is unaffected.
 - Cost: none beyond the existing inventory. The agent already inspects each managed container by full ID to recheck ownership; `RestartCount` is read from that same response. There is no extra engine call, and the existing 1000-container, 100-per-page, 15-second and 512 KiB limits apply (the member adds at most about 30 bytes per item).
 - The value is a point-in-time engine counter; a recreated container starts again from its own count. It is not a health verdict.
-- The same signed session, monitor credential and epoch checks apply. A deploy credential, a missing credential or a different method is refused as for every other monitor route.
+- The same signed session, monitor credential and epoch checks apply as for every other monitor route.
+
+**Discovery is by trying, not by capability string.** Existing clients reject a `GET /v1/capabilities` document with more than 32 entries (monitor plus `deployment_grants`), and an agent with every grant already lists exactly 32, so no new string can be added. A client sends the opted-in request. An agent that supports it honours it. An older agent answers `400 INVALID_REQUEST` for the unknown member; the client then repeats the same page without `restartCount` and remembers "unsupported" for that session epoch. This is safe because inventory is read-only. An agent whose backend cannot report counts answers `501 UNSUPPORTED`, handled the same way. Absence of the member is unsupported, never zero. A test pins the all-grants capability list at 32 entries.
 
 ## Separate deployment authority
 
