@@ -111,3 +111,11 @@ func TestMonitorAggregateHTTPSAuthority(t *testing.T) {
 		t.Fatal("monitor discovery", w.Code, w.Body.String())
 	}
 }
+
+func TestMonitorAggregateFlagRefusedOnUnixListener(t *testing.T) {
+	var out, diagnostics strings.Builder
+	code := Main([]string{"--socket", "/tmp/dill-synthetic.sock", "--monitor-aggregate-metrics"}, &out, &diagnostics, false)
+	if code != 1 || !strings.Contains(diagnostics.String(), "--monitor-aggregate-metrics requires --https-listen") {
+		t.Fatalf("unix listener accepted the flag: %d %q", code, diagnostics.String())
+	}
+}

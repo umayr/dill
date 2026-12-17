@@ -6,6 +6,12 @@ Run one agent per Docker target. The standard `dill` binary includes `dill agent
 2. Start the agent with `--https-dir /absolute/new/credentials --https-listen <private-ip>:<port>` and the normal `--engine-socket`, `--engine-id`, `--daemon-id` and `--generation` enrollment flags. Supply a literal private address; apply host firewall rules for your network and keep the credential directory and all ancestors protected. Do not run a public listener or forward the Docker socket.
 3. From a private local terminal, invoke the same command with `--print-https-pairing` appended. This prints one JSON bundle to stdout and exits without listening; **the output is a reusable secret**, not an expiring code. Copy it only through trusted local means, with the listener address entered separately in Brine. Do not log, paste into public support messages, or store the bundle in ordinary temporary files. The export records the configured engine binding; the signed session checks the actual daemon before Brine accepts it. The exact v1 bundle remains monitor-only, including when deployment is configured. The deploy credential is never part of this export.
 
+## Signed aggregate memory (opt-in)
+
+`--monitor-aggregate-metrics` (default off, requires `--https-listen`; with the Unix listener startup fails) enables the [signed aggregate memory routes](monitor-aggregate-v1.md) for the existing monitor credential. It adds no credential and changes no other route. Without the flag both routes are absent and never advertised.
+
+At startup the agent proves the engine socket's daemon is local: the peer of the connected Unix socket (SO_PEERCRED) must be a process whose `/proc/<pid>/exe` is named `dockerd` and whose mount and PID namespaces equal the agent's own. If that fails, or off Linux, the flag is ignored with a warning and the routes stay absent. The same proof runs again on every acquisition; if it later fails, the host memory pair is withheld. A proxy (socat, docker-socket-proxy), a socket-activated daemon (the socket's creator is systemd), a rootless daemon, a daemon in another namespace or an agent that may not read `/proc/<pid>/exe` and `/proc/<pid>/ns/*` of the daemon (this needs root or `CAP_SYS_PTRACE`) all fail closed. The shipped systemd unit runs unprivileged and does not grant that. The optional drop-in `packaging/systemd/dill-agent-metrics.conf` (see [the systemd guide](host-agent-systemd.md#optional-signed-aggregate-memory)) adds the flag and grants only `CAP_SYS_PTRACE`; installing it is an operator decision with real privilege cost. Podman is not supported.
+
 ## Capability metadata
 
 `GET /v1/capabilities` requires the monitor bearer over HTTPS and returns `schema: dill.agent.capabilities.v1`, a `monitor` operation-name array and a separate `deployment_grants` array. Deployment entries require both an active configured backend and an explicit host grant; disabled backends are never advertised. Entries are metadata, not authorization: this route does not enable staging, invoke an engine, expose credentials, or let a monitor bearer use deployment routes. A deploy bearer cannot read the monitor document. The report describes configured routes, not successful workload execution or independent daemon capabilities. No endpoint is probed by executing an operation.
@@ -17,7 +23,7 @@ Provision an independent random 32-byte deploy credential out of band. Never rep
 | Credential | Grant | HTTPS method and route |
 | --- | --- | --- |
 | Monitor | built-in monitor | `POST /v1/session`, `/v1/inventory`, `/v1/inspect`, `/v1/logs`; `GET /v1/capabilities` |
-| Monitor | built-in monitor, host opt-in only | `POST /v1/monitor/capabilities`, `/v1/monitor/metrics` ([signed aggregate](monitor-aggregate-v1.md)); absent otherwise (no binary wires the opt-in yet) and never listed by `GET /v1/capabilities` |
+| Monitor | built-in monitor, host opt-in only | `POST /v1/monitor/capabilities`, `/v1/monitor/metrics` ([signed aggregate](monitor-aggregate-v1.md)); absent unless `--monitor-aggregate-metrics` is set and the daemon is proven local, and never listed by `GET /v1/capabilities` |
 | Deploy | `stage` | `POST /v1/snapshots` |
 | Deploy | `manifest` | `GET /v1/snapshots/{id}` |
 | Deploy | `preview` | `POST /v1/deploy/preview` |
