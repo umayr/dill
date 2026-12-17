@@ -155,3 +155,135 @@ func TestInventoryRestartCountOptIn(t *testing.T) {
 		t.Fatal("opt-in without backend support must be unsupported")
 	}
 }
+
+func TestInventoryRestartCountEdgeCases(t *testing.T) {
+	labels := map[string]string{"dill.managed": "true", "dill.stack": "s", "dill.service": "v"}
+	ids := []string{fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2), fmt.Sprintf("%064x", 3)}
+	max := uint64(1<<53 - 1)
+	m := &restartMock{inventoryMock{inspections: map[string]InventoryContainer{}}}
+	for _, id := range ids {
+		m.rows = append(m.rows, InventoryContainer{ID: id, Labels: labels})
+		m.inspections[id] = InventoryContainer{ID: id, Labels: labels, RestartCount: &max}
+	}
+	s, e := New(Config{EngineID: "11111111-1111-1111-1111-111111111111", Generation: 1, EngineKind: "docker", EngineSocket: "unix:///engine", DaemonID: "id", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: identity("id"), InventoryBackend: m})
+	if e != nil {
+		t.Fatal(e)
+	}
+	call := func(epoch, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/inventory", bytes.NewBufferString(body))
+		r.Header.Set("X-Request-Id", strings.Repeat("a", 32))
+		r.Header.Set("X-Brine-Binding", "1")
+		r.Header.Set("X-Agent-Epoch", epoch)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+
+	// Each page is shaped by its own request; the cursor carries no opt-in state.
+	var cursor any
+	for i, optIn := range []bool{true, false, true} {
+		req := map[string]any{"cursor": cursor, "limit": 1}
+		if optIn {
+			req["restartCount"] = true
+		}
+		b, _ := json.Marshal(req)
+		w := call(s.epoch, string(b))
+		if w.Code != 200 {
+			t.Fatal(i, w.Code, w.Body.String())
+		}
+		var got struct {
+			Data struct {
+				Items      []map[string]any
+				NextCursor *string
+			}
+		}
+		if json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Data.Items) != 1 || got.Data.Items[0]["id"] != ids[i] {
+			t.Fatal("skipped or duplicated item", i, w.Body.String())
+		}
+		if _, has := got.Data.Items[0]["restartCount"]; has != optIn {
+			t.Fatal("page shape follows its own request", i, w.Body.String())
+		}
+		if optIn && got.Data.Items[0]["restartCount"] != float64(max) {
+			t.Fatal(w.Body.String())
+		}
+		cursor = nil
+		if got.Data.NextCursor != nil {
+			cursor = *got.Data.NextCursor
+		}
+	}
+	if cursor != nil {
+		t.Fatal("expected last page")
+	}
+
+	for name, body := range map[string]string{
+		"duplicate key":   `{"cursor":null,"limit":1,"restartCount":true,"restartCount":true}`,
+		"capitalised":     `{"cursor":null,"limit":1,"RestartCount":true}`,
+		"lower-case":      `{"cursor":null,"limit":1,"restartcount":true}`,
+		"both spellings":  `{"cursor":null,"limit":1,"restartCount":true,"RestartCount":true}`,
+		"not an object":   `[true]`,
+		"truncated":       `{"cursor":null,"limit":1,"restartCount":true`,
+		"trailing value":  `{"cursor":null,"limit":1,"restartCount":true} {}`,
+		"string true":     `{"cursor":null,"limit":1,"restartCount":"true"}`,
+		"only the opt-in": `{"restartCount":true}`,
+	} {
+		if c := call(s.epoch, body).Code; c != 400 {
+			t.Errorf("%s: got %d want 400", name, c)
+		}
+	}
+
+	// The 400 and 501 paths still sit behind the session epoch check.
+	for _, body := range []string{`{"cursor":null,"limit":1,"restartCount":true}`, `{"cursor":null,"limit":1,"restartCount":false}`} {
+		if c := call("stale", body).Code; c != 403 {
+			t.Errorf("stale epoch: got %d want 403", c)
+		}
+		if c := call("", body).Code; c != 403 {
+			t.Errorf("missing epoch: got %d want 403", c)
+		}
+	}
+}
+
+func TestInventoryRestartCountSizeLimit(t *testing.T) {
+	labels := map[string]string{"dill.managed": "true", "dill.stack": "s", "dill.service": "v"}
+	max := uint64(1<<53 - 1)
+	build := func(nameLen int) *Server {
+		m := &restartMock{inventoryMock{inspections: map[string]InventoryContainer{}}}
+		for i := 1; i <= 100; i++ {
+			id := fmt.Sprintf("%064x", i)
+			c := InventoryContainer{ID: id, Labels: labels, Name: strings.Repeat("n", nameLen), RestartCount: &max}
+			m.rows = append(m.rows, c)
+			m.inspections[id] = c
+		}
+		s, e := New(Config{EngineID: "11111111-1111-1111-1111-111111111111", Generation: 1, EngineKind: "docker", EngineSocket: "unix:///engine", DaemonID: "id", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: identity("id"), InventoryBackend: m})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return s
+	}
+	call := func(s *Server, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/inventory", bytes.NewBufferString(body))
+		r.Header.Set("X-Request-Id", strings.Repeat("a", 32))
+		r.Header.Set("X-Brine-Binding", "1")
+		r.Header.Set("X-Agent-Epoch", s.epoch)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	const plain, optIn = `{"cursor":null,"limit":100}`, `{"cursor":null,"limit":100,"restartCount":true}`
+	// Size a page so it fits the 512 KiB cap by less than the opt-in adds.
+	base := len(call(build(0), plain).Body.Bytes())
+	nameLen := (512<<10 - 1 - base) / 100
+	s := build(nameLen)
+	if w := call(s, plain); w.Code != 200 || w.Body.Len() > 512<<10 {
+		t.Fatal("page without opt-in must fit", w.Code, w.Body.Len())
+	}
+	// Each opted-in item adds at most 32 bytes (,"restartCount":9007199254740991).
+	if w := call(s, optIn); w.Code != 413 || !strings.Contains(w.Body.String(), "LIMIT_EXCEEDED") || strings.Contains(w.Body.String(), `"retryable":true`) {
+		t.Fatal("opted-in page over the cap must be a non-retryable 413", w.Code)
+	}
+	// A smaller limit with the opt-in fits.
+	if w := call(s, `{"cursor":null,"limit":50,"restartCount":true}`); w.Code != 200 {
+		t.Fatal(w.Code)
+	}
+}

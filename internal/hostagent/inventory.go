@@ -110,6 +110,9 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request, id string, bo
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
+	// ServeHTTP has already run uniqueJSON, so malformed or duplicate-key bodies
+	// never reach this lookup. Key matching is exact: other casings are unknown
+	// members and fail the exactObject and DisallowUnknownFields checks below.
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal(body, &fields)
 	_, optIn := fields["restartCount"]
