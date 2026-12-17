@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,7 +78,7 @@ func newAgg(t *testing.T, generation uint64) *aggHarness {
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
 	h.pub = key.Public().(ed25519.PublicKey)
 	s, err := New(Config{EngineID: "11111111-1111-4111-8111-111111111111", Generation: generation, EngineKind: "docker",
-		EngineSocket: "unix:///synthetic/docker.sock", DaemonID: "daemon", PrivateKey: key, Identity: identity("daemon"),
+		EngineSocket: "unix:///synthetic/docker.sock", DaemonID: "daemon", PrivateKey: key, Identity: identity("daemon"), AuthenticatedTransport: true,
 		AggregateMetrics: func(ctx context.Context) (metricsmodel.Snapshot, error) {
 			h.calls.Add(1)
 			if h.hold != nil {
@@ -535,5 +536,77 @@ func TestMonitorResponseBytesEncoding(t *testing.T) {
 	digest := sha256.Sum256([]byte("body"))
 	if !bytes.Equal(b, append(want, digest[:]...)) {
 		t.Fatal("canonical bytes differ")
+	}
+}
+
+type slowBody struct {
+	delay time.Duration
+	r     io.Reader
+}
+
+func (b *slowBody) Read(p []byte) (int, error) { time.Sleep(b.delay); return b.r.Read(p) }
+
+func TestAggregateRejectsEscapes(t *testing.T) {
+	h := newAgg(t, 1)
+	for _, body := range []string{"{\"capability\":\"brine.agent.metrics.aggregate\\/1\"}", "{\"capabilit\\u0079\":\"brine.agent.metrics.aggregate/1\"}", "{\"capability\":\"brine.agent.metrics.aggregate/\\u0031\"}"} {
+		if w := h.request(MonitorMetricsPath, body); w.Code != 400 || errorCode(t, w) != "INVALID_REQUEST" {
+			t.Errorf("escape accepted: %s -> %d", body, w.Code)
+		}
+	}
+	if h.calls.Load() != 0 {
+		t.Fatal("collector invoked")
+	}
+}
+
+func TestAggregateSampleDepthBound(t *testing.T) {
+	h := newAgg(t, 1)
+	for _, body := range []string{`{"capability":{"a":{"b":{"c":{"d":1}}}}}`, `[[[[[]]]]]`, `{"capability":[[[[1]]]]}`} {
+		if w := h.request(MonitorMetricsPath, body); w.Code != 400 {
+			t.Errorf("deep body %s -> %d", body, w.Code)
+		}
+	}
+}
+
+// A slow body and a slow backend share one absolute 2 s deadline, and a
+// backend that ignores its context cannot hold the response past it.
+func TestAggregateAbsoluteDeadline(t *testing.T) {
+	h := newAgg(t, 1)
+	release := make(chan struct{})
+	defer close(release)
+	snap := h.snap
+	h.s.c.AggregateMetrics = func(ctx context.Context) (metricsmodel.Snapshot, error) {
+		<-ctx.Done()
+		return snap, nil
+	}
+	start := time.Now()
+	w := h.sample(func(r *http.Request) {
+		r.Body = io.NopCloser(&slowBody{delay: 900 * time.Millisecond, r: strings.NewReader(sampleBody)})
+	})
+	if elapsed := time.Since(start); w.Code != 503 || elapsed > 2300*time.Millisecond {
+		t.Fatalf("code %d after %v", w.Code, elapsed)
+	}
+	// A backend that ignores cancellation entirely: the slot is freed at the deadline.
+	h = newAgg(t, 1)
+	h.s.c.AggregateMetrics = func(context.Context) (metricsmodel.Snapshot, error) {
+		<-release
+		return snap, nil
+	}
+	start = time.Now()
+	w = h.sample()
+	if elapsed := time.Since(start); w.Code != 503 || elapsed > 2300*time.Millisecond {
+		t.Fatalf("noncooperating backend held the request %v (code %d)", elapsed, w.Code)
+	}
+	h.now = h.now.Add(10 * time.Second)
+	if w := h.discover(); w.Code != 200 {
+		t.Fatalf("slot not released after deadline: %d", w.Code)
+	}
+}
+
+func TestAggregateRequiresAuthenticatedTransport(t *testing.T) {
+	_, err := New(Config{EngineID: "11111111-1111-4111-8111-111111111111", Generation: 1, EngineKind: "docker",
+		EngineSocket: "unix:///synthetic/docker.sock", DaemonID: "daemon", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: identity("daemon"),
+		AggregateMetrics: func(context.Context) (metricsmodel.Snapshot, error) { return metricsmodel.Snapshot{}, nil }})
+	if err == nil {
+		t.Fatal("aggregate metrics accepted without the authenticated transport")
 	}
 }

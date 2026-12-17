@@ -26,7 +26,7 @@ func aggregateSnapshot() metricsmodel.Snapshot {
 func TestMonitorAggregateHTTPSAuthority(t *testing.T) {
 	const monitor, deploy, scrape = "synthetic-monitor", "synthetic-deploy", "synthetic-scrape"
 	cfg := hostagent.Config{EngineID: "11111111-1111-4111-8111-111111111111", Generation: 1, EngineKind: "docker",
-		EngineSocket: "unix:///synthetic/docker.sock", DaemonID: "daemon", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: testDaemonID("daemon")}
+		EngineSocket: "unix:///synthetic/docker.sock", DaemonID: "daemon", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: testDaemonID("daemon"), AuthenticatedTransport: true}
 	var collections atomic.Int32
 	boot := func(enabled bool) (http.Handler, *hostagent.Server) {
 		c := cfg

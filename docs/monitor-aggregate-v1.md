@@ -6,7 +6,7 @@ A read-only, signed JSON view of the immutable [`metricsmodel.Snapshot`](../inte
 
 - **Implemented:** both routes, request validation, signing, admission and cadence, response projection and the HTTPS monitor-only dispatch, driven by a backend function (`hostagent.Config.AggregateMetrics`). All tests use synthetic snapshots.
 - **Not in the released binary yet:** no host-local flag and no native Linux Docker acquisition is wired. Until that follow-up lands and is qualified on a native host, no agent serves these routes: both stay absent and nothing is advertised. **Native qualification has not been run.**
-- Routes exist only when a backend is configured **and** the engine kind is `docker`. Podman, proxied daemons and targets without proven procfs locality never get a backend.
+- Routes exist only when a backend is configured on the authenticated HTTPS transport (`Config.AuthenticatedTransport`; `hostagent.New` refuses a backend without it, so the Unix listener can never serve them) **and** the engine kind is `docker`. Podman, proxied daemons and targets without proven procfs locality never get a backend.
 
 ## Authority
 
@@ -26,7 +26,7 @@ Both are `POST`, exact literal paths, HTTPS only, after bearer authentication:
 
 Check order: TLS and one valid bearer (401); the route exists, which requires the backend (404, for any credential, so a deploy credential cannot learn whether the host opted in); monitor role (403 with plain-text `forbidden`); then the extension checks: valid `X-Request-Id`, request target, header budget, binding, epoch, content headers and framing, body size, body syntax and shape, capability. Nothing collects before every check passes and admission succeeds.
 
-Requests need exactly one each of `X-Request-Id` (32 lowercase hex, fresh), `X-Brine-Binding` (canonical decimal generation, exactly the enrolled value), `X-Agent-Epoch` (the verified session epoch) and `Content-Type: application/json` (no parameters). Duplicates and comma-folded values are rejected. The request target must equal the literal path: any query (even `?`), fragment, encoded path, absolute-form target or trailing slash is refused. Content-Encoding, trailers, chunked and unknown-length bodies are refused. The body is at most 512 bytes of valid UTF-8 JSON with no duplicate keys, no trailing values, depth at most 4, no nulls, exact case-sensitive keys and the right scalar types; insignificant whitespace is allowed. A well-formed capability identifier is 1-64 characters of `[a-z0-9./-]`; any other well-formed identifier is `501 UNSUPPORTED`.
+Requests need exactly one each of `X-Request-Id` (32 lowercase hex; freshness is the client's job, the agent keeps no replay cache and relies on the cadence limit), `X-Brine-Binding` (canonical decimal generation, exactly the enrolled value), `X-Agent-Epoch` (the verified session epoch) and `Content-Type: application/json` (no parameters). Duplicates and comma-folded values are rejected. The request target must equal the literal path: any query (even `?`), fragment, encoded path, absolute-form target or trailing slash is refused. Content-Encoding, trailers, chunked and unknown-length bodies are refused. The body is at most 512 bytes of valid UTF-8 JSON with no backslash at all (escapes are refused, so accepted bytes are canonical), no duplicate keys, no trailing values, depth at most 4, no nulls, exact case-sensitive keys and the right scalar types; insignificant whitespace is allowed. A well-formed capability identifier is 1-64 characters of `[a-z0-9./-]`; any other well-formed identifier is `501 UNSUPPORTED`.
 
 ### Responses
 
@@ -43,7 +43,7 @@ Only 200 responses are signed. Errors are unsigned: `{"version":"brine.agent.rea
 |---|---|---|
 | 400 | `INVALID_REQUEST` | Any shape, header, framing, target or ID violation. The echo is `""` unless the ID itself was valid. |
 | 403 | `EPOCH_MISMATCH` | Missing, duplicate or stale epoch. |
-| 409 | `BINDING_CHANGED` | Wrong generation, or the live daemon no longer matches the enrollment. |
+| 409 | `BINDING_CHANGED` | Missing, duplicate or wrong `X-Brine-Binding`, or the live daemon no longer matches the enrollment. |
 | 413 | `LIMIT_EXCEEDED` | Body over 512 bytes. |
 | 431 | `LIMIT_EXCEEDED` | Request header budget over 8 KiB. |
 | 501 | `UNSUPPORTED` | Well-formed but unknown capability identifier. |
@@ -72,7 +72,7 @@ Freshness: the agent publishes no timestamp. Every value comes from one request-
 
 - One extension request per agent at a time, discovery included, held through delivery. No queue: a second request is `429 BUSY`.
 - Sample starts are at least 5 s apart (monotonic, start to start). An admitted attempt, even a failed one, moves the marker. A request refused by cadence, by the single slot or by a busy backend (`metricscollect.ErrBusy`) does not. Discovery is limited to one per second, performs no collection and does not consume the sample cadence.
-- Absolute request cap 2 s; the backend runs under that context and a late result is discarded; 250 ms delivery write deadline.
+- One absolute 2 s deadline from handler start covers reading the request, admission and collection (`context.WithDeadline`). The handler waits for the backend only until that deadline: a backend that ignores cancellation cannot hold the request or the slot, and its late result is discarded. The stray call finishes in the background under the collector's own admission and call budget, so a new sample meanwhile gets `BUSY` from the collector. 250 ms delivery write deadline.
 - At most 512 request body bytes, 4 KiB response, 8 KiB header budget (field name plus value plus 4 per occurrence, including `Host`). The header budget is measured after Go's HTTP/1 parser, whose own limit for the listener is 16 KiB, so the 8 KiB figure is enforced by the handler.
 - Acquisition ceilings belong to `internal/metricscollect` (1 s, 250 ms per call, 100 candidates, 20 samples, 4 MiB, 23 upstream calls) and are unproven on a native host.
 - Backend errors map to `BUSY` (`ErrBusy`), `BINDING_CHANGED` (`ErrDaemonUnverified`, `ErrMemoryBinding`) and `OBSERVATION_UNAVAILABLE` (everything else). The Prometheus listener is not wired; when it is, both readers must share this agent's one collector and admission slot, so either can win the next 5 s slot.

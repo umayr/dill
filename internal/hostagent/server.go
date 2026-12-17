@@ -48,6 +48,10 @@ type Config struct {
 	ContainerMetrics                   ContainerMetricsBackend
 	// AggregateMetrics enables the signed aggregate monitor routes; nil keeps them absent.
 	AggregateMetrics AggregateBackend
+	// AuthenticatedTransport must be true for AggregateMetrics: the routes are
+	// served only behind the HTTPS monitor-credential dispatcher, never on the
+	// unauthenticated Unix listener. New refuses AggregateMetrics without it.
+	AuthenticatedTransport bool
 }
 type Server struct {
 	c                      Config
@@ -71,6 +75,9 @@ func New(c Config) (*Server, error) {
 		if !utf8.ValidString(s) || len(s) > 4096 {
 			return nil, errors.New("invalid agent configuration")
 		}
+	}
+	if c.AggregateMetrics != nil && !c.AuthenticatedTransport {
+		return nil, errors.New("aggregate metrics require the authenticated HTTPS transport")
 	}
 	// Reject inconsistent expanded private keys rather than advertising a key that cannot verify signatures.
 	derived := ed25519.NewKeyFromSeed(c.PrivateKey[:32])
