@@ -10,6 +10,25 @@ Run one agent per Docker target. The standard `dill` binary includes `dill agent
 
 `GET /v1/capabilities` requires the monitor bearer over HTTPS and returns `schema: dill.agent.capabilities.v1`, a `monitor` operation-name array and a separate `deployment_grants` array. Deployment entries require both an active configured backend and an explicit host grant; disabled backends are never advertised. Entries are metadata, not authorization: this route does not enable staging, invoke an engine, expose credentials, or let a monitor bearer use deployment routes. A deploy bearer cannot read the monitor document. The report describes configured routes, not successful workload execution or independent daemon capabilities. No endpoint is probed by executing an operation.
 
+## Inventory restart counts
+
+`POST /v1/inventory` normally accepts exactly `cursor` and `limit`. A client may add one more member, `"restartCount": true` (only the literal `true`; `false`, `null` or any other value is `400 INVALID_REQUEST`). Only then does each item gain a `restartCount` member after `image`:
+
+```json
+{"id":"...","name":"demo_web","stack":"demo","service":"web","state":"running","image":"example/web:1","restartCount":0}
+```
+
+- `restartCount` is a non-negative integer no larger than 2^53-1, copied from the engine's `RestartCount` (Docker; Podman through the Docker-compatible API is expected to behave the same but is not covered by a Podman fixture). `0` is a measured zero.
+- `null` means the engine did not report a valid value for that container (absent, null, negative, fractional, non-numeric or out of range). It is never converted to zero. Treat it as unavailable.
+- A request without `restartCount` gets exactly the previous response bytes, so an existing strict client is unaffected.
+- Cost: none beyond the existing inventory. The agent already inspects each managed container by full ID to recheck ownership; `RestartCount` is read from that same response. There is no extra engine call, and the existing 1000-container, 100-per-page, 15-second and 512 KiB limits apply (the member adds at most 32 bytes per item, `,"restartCount":9007199254740991`).
+- The value is a point-in-time engine counter; a recreated container starts again from its own count. It is not a health verdict.
+- The same signed session, monitor credential and epoch checks apply as for every other monitor route.
+
+**Discovery is by trying, not by capability string.** Released Brine, before its cap raise, rejects a `GET /v1/capabilities` document with more than 32 entries (monitor plus `deployment_grants`) as a protocol error, and an agent with every grant already lists exactly 32, so no new string can be added. New read features must not add capability strings; they are discovered by trying the request. A client sends the opted-in request. An agent that supports it honours it. An older agent answers `400 INVALID_REQUEST` for the unknown member; the client then repeats the same page without `restartCount` and remembers "unsupported" for that session epoch. This is safe because inventory is read-only. An agent whose backend cannot report counts answers `501 UNSUPPORTED`, handled the same way. Absence of the member is unsupported, never zero. A test pins the all-grants capability list at 32 entries.
+
+**Size.** The opt-in adds bytes, so a full page that fits the 512 KiB response cap without it can exceed it with it. The agent then answers `413 LIMIT_EXCEEDED`, which is not retryable as sent. A client that gets 413 on an opted-in page retries that page without `restartCount`, or with a smaller `limit`.
+
 ## Separate deployment authority
 
 Provision an independent random 32-byte deploy credential out of band. Never repurpose a current or retired monitor token as a deploy token. Store it as unpadded base64url (optionally followed by one newline) in an owner-only regular file under trusted ancestors. Pass its absolute path with `--https-deploy-token-file`. Staging and deployment startup configurations require this file and reject a credential equal to the monitor token. `init-https` does not create it. Grant each operation with a separate `--https-deploy-grant NAME`; the default is no grants, and unknown names are rejected. A grant does not enable or replace the corresponding backend configuration or its checks.

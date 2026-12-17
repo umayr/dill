@@ -26,7 +26,25 @@ type InventoryBackend interface {
 type InventoryContainer struct {
 	ID, Name, State, Image string
 	Labels                 map[string]string
+	// RestartCount is the engine's own RestartCount for the container, or nil
+	// when the engine did not report a valid non-negative value. Nil is never
+	// converted to zero.
+	RestartCount *uint64
 }
+
+// Clients opt in per request with "restartCount": true. This is deliberately
+// not a capability string: released clients reject a capabilities document with
+// more than 32 entries and an all-grants agent already lists exactly 32.
+
+// RestartCountBackend is implemented by an InventoryBackend whose
+// InventoryInspect fills InventoryContainer.RestartCount when available.
+type RestartCountBackend interface{ ReportsRestartCount() bool }
+
+func (s *Server) InventoryRestartCountEnabled() bool {
+	b, ok := s.c.InventoryBackend.(RestartCountBackend)
+	return ok && b.ReportsRestartCount()
+}
+
 type inventoryItem struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
@@ -34,6 +52,13 @@ type inventoryItem struct {
 	Service string `json:"service"`
 	State   string `json:"state"`
 	Image   string `json:"image"`
+}
+
+// inventoryItemRestarts is used only when the request opted in; the default
+// item shape above is unchanged.
+type inventoryItemRestarts struct {
+	inventoryItem
+	RestartCount *uint64 `json:"restartCount"`
 }
 type inventoryCursor struct {
 	Epoch      string `json:"epoch"`
@@ -80,11 +105,27 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request, id string, bo
 	var req struct {
 		Cursor *string `json:"cursor"`
 		Limit  int     `json:"limit"`
+		// RestartCount is the opt-in; only the literal true is accepted.
+		RestartCount *bool `json:"restartCount"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if !exactObject(body, "cursor", "limit") || dec.Decode(&req) != nil || req.Limit < 1 || req.Limit > 100 {
+	// ServeHTTP has already run uniqueJSON, so malformed or duplicate-key bodies
+	// never reach this lookup. Key matching is exact: other casings are unknown
+	// members and fail the exactObject and DisallowUnknownFields checks below.
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal(body, &fields)
+	_, optIn := fields["restartCount"]
+	names := []string{"cursor", "limit"}
+	if optIn {
+		names = append(names, "restartCount")
+	}
+	if !exactObject(body, names...) || dec.Decode(&req) != nil || req.Limit < 1 || req.Limit > 100 || (optIn && (req.RestartCount == nil || !*req.RestartCount)) {
 		fail(w, id, 400, "INVALID_REQUEST", "Invalid request.", false)
+		return
+	}
+	if optIn && !s.InventoryRestartCountEnabled() {
+		fail(w, id, 501, "UNSUPPORTED", "Unsupported.", false)
 		return
 	}
 	now := time.Now().UTC()
@@ -123,6 +164,7 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request, id string, bo
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].ID < list[j].ID })
 	items := make([]inventoryItem, 0, req.Limit)
+	var restarts []*uint64
 	var next any
 	prev := ""
 	for _, candidate := range list {
@@ -160,12 +202,21 @@ func (s *Server) inventory(w http.ResponseWriter, r *http.Request, id string, bo
 			break
 		}
 		items = append(items, inventoryItem{c.ID, c.Name, c.Labels["dill.stack"], c.Labels["dill.service"], c.State, c.Image})
+		restarts = append(restarts, c.RestartCount)
 	}
 	if ctx.Err() != nil {
 		inventoryError(w, id, ctx)
 		return
 	}
-	data := map[string]any{"items": items, "nextCursor": next, "observedAt": now.Format(time.RFC3339Nano)}
+	var shown any = items
+	if optIn {
+		with := make([]inventoryItemRestarts, len(items))
+		for i := range items {
+			with[i] = inventoryItemRestarts{items[i], restarts[i]}
+		}
+		shown = with
+	}
+	data := map[string]any{"items": shown, "nextCursor": next, "observedAt": now.Format(time.RFC3339Nano)}
 	b, e := json.Marshal(envelope{Version: Version, RequestID: id, Data: data})
 	if e != nil || len(b)+1 > 512<<10 {
 		fail(w, id, 413, "LIMIT_EXCEEDED", "Limit exceeded.", false)
