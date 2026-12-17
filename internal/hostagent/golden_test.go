@@ -49,6 +49,11 @@ func TestAgentReadGoldens(t *testing.T) {
 		{ID: second, Name: "demo_db", State: "exited", Image: "example/db:1", Labels: map[string]string{"dill.managed": "true", "dill.stack": "demo", "dill.service": "db"}},
 	}
 	inventory := &inventoryMock{rows: containers, inspections: map[string]InventoryContainer{first: containers[0], second: containers[1]}}
+	// A reporting backend returns a measured zero for one container and unavailable for the other.
+	zero := uint64(0)
+	withRestarts := []InventoryContainer{containers[0], containers[1]}
+	withRestarts[0].RestartCount = &zero
+	restartInventory := &restartMock{inventoryMock{rows: withRestarts, inspections: map[string]InventoryContainer{first: withRestarts[0], second: withRestarts[1]}}}
 	user, created, restart, network := "1000", observed, "unless-stopped", "demo"
 	profile := InspectProfile{ID: first, Name: "demo_web", Image: "example/web:1", ImageID: "sha256:" + strings.Repeat("c", 64), State: "running", CreatedAt: &created, RestartPolicy: &restart, User: &user,
 		Command: []string{"serve"}, EnvKeys: []string{"MODE", "PASSWORD"}, Labels: map[string]string{},
@@ -73,6 +78,16 @@ func TestAgentReadGoldens(t *testing.T) {
 			// A null value is an unavailable measurement, not zero.
 			return ContainerMetrics{ObservedAt: time.Now(), ContainerMetricValues: ContainerMetricValues{CPUBasisPoints: &cpu, MemoryUsageBytes: &memory, NetworkRxBytes: &rx}}, nil
 		}}
+	restartServer := func() *Server {
+		c := config
+		c.InventoryBackend = restartInventory
+		s, err := New(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.epoch = raw.EncodeToString(make([]byte, 32))
+		return s
+	}
 	newServer := func(change func(*Config)) *Server {
 		t.Helper()
 		c := config
@@ -112,6 +127,12 @@ func TestAgentReadGoldens(t *testing.T) {
 	check("session.json", s, request(s, "/v1/session", `{"nonce":"`+raw.EncodeToString(make([]byte, 32))+`"}`), 200)
 	check("inventory.json", s, request(s, "/v1/inventory", `{"cursor":null,"limit":100}`), 200)
 	check("inventory-page.json", s, request(s, "/v1/inventory", `{"cursor":null,"limit":1}`), 200)
+	// The default response is the same bytes whether or not the backend reports restart counts.
+	rs := restartServer()
+	check("inventory-reporting-backend.json", rs, request(rs, "/v1/inventory", `{"cursor":null,"limit":100}`), 200)
+	check("inventory-restart-count.json", rs, request(rs, "/v1/inventory", `{"cursor":null,"limit":100,"restartCount":true}`), 200)
+	check("error-unsupported-restart-count-501.json", s, request(s, "/v1/inventory", `{"cursor":null,"limit":100,"restartCount":true}`), 501)
+	check("error-invalid-restart-count-400.json", rs, request(rs, "/v1/inventory", `{"cursor":null,"limit":100,"restartCount":false}`), 400)
 	check("inspect.json", s, request(s, "/v1/inspect", target), 200)
 	check("container-memory.json", s, request(s, ContainerMemoryPath, target), 200)
 	check("container-metrics.json", s, request(s, ContainerMetricsPath, target), 200)

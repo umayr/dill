@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -154,9 +155,11 @@ func (d dockerIdentity) InventoryInspect(ctx context.Context, id string) (hostag
 		return out, errors.New("engine unavailable")
 	}
 	var v struct {
-		ID    string `json:"Id"`
-		Name  string `json:"Name"`
-		State struct {
+		ID   string `json:"Id"`
+		Name string `json:"Name"`
+		// RestartCount stays raw so absence or bad types become unavailable, not zero.
+		RestartCount json.RawMessage `json:"RestartCount"`
+		State        struct {
 			Status string `json:"Status"`
 		} `json:"State"`
 		Config struct {
@@ -167,8 +170,16 @@ func (d dockerIdentity) InventoryInspect(ctx context.Context, id string) (hostag
 	if err = json.NewDecoder(http.MaxBytesReader(nil, resp.Body, 2<<20)).Decode(&v); err != nil {
 		return out, err
 	}
-	return hostagent.InventoryContainer{ID: v.ID, Name: strings.TrimPrefix(v.Name, "/"), State: v.State.Status, Image: v.Config.Image, Labels: v.Config.Labels}, nil
+	var restarts *uint64
+	// Only a plain JSON integer counts; null, strings, floats and negatives are unavailable.
+	if n, err := strconv.ParseUint(string(v.RestartCount), 10, 64); err == nil && n <= 1<<53-1 {
+		restarts = &n
+	}
+	return hostagent.InventoryContainer{ID: v.ID, Name: strings.TrimPrefix(v.Name, "/"), State: v.State.Status, Image: v.Config.Image, Labels: v.Config.Labels, RestartCount: restarts}, nil
 }
+
+// ReportsRestartCount: Docker and Podman (compat API) inspect both carry RestartCount.
+func (dockerIdentity) ReportsRestartCount() bool { return true }
 func serveAgent(args []string, out, diagnostics io.Writer, combined bool, executors ...PreparedExecutor) error {
 	if len(executors) > 1 {
 		return errors.New("at most one combined prepared executor is supported")

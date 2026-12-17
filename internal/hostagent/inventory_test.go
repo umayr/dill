@@ -79,3 +79,79 @@ func TestInventoryHTTP(t *testing.T) {
 		t.Fatal("truncated scan")
 	}
 }
+
+type restartMock struct{ inventoryMock }
+
+func (*restartMock) ReportsRestartCount() bool { return true }
+
+func TestInventoryRestartCountOptIn(t *testing.T) {
+	labels := map[string]string{"dill.managed": "true", "dill.stack": "s", "dill.service": "v"}
+	id1, id2, id3 := fmt.Sprintf("%064x", 1), fmt.Sprintf("%064x", 2), fmt.Sprintf("%064x", 3)
+	three := uint64(3)
+	zero := uint64(0)
+	rows := []InventoryContainer{{ID: id1, Labels: labels}, {ID: id2, Labels: labels}, {ID: id3, Labels: labels}}
+	insp := map[string]InventoryContainer{id1: {ID: id1, Labels: labels, RestartCount: &three}, id2: {ID: id2, Labels: labels}, id3: {ID: id3, Labels: labels, RestartCount: &zero}}
+	server := func(b InventoryBackend) *Server {
+		s, e := New(Config{EngineID: "11111111-1111-1111-1111-111111111111", Generation: 1, EngineKind: "docker", EngineSocket: "unix:///engine", DaemonID: "id", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, 32)), Identity: identity("id"), InventoryBackend: b})
+		if e != nil {
+			t.Fatal(e)
+		}
+		return s
+	}
+	call := func(s *Server, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/inventory", bytes.NewBufferString(body))
+		r.Header.Set("X-Request-Id", strings.Repeat("a", 32))
+		r.Header.Set("X-Brine-Binding", "1")
+		r.Header.Set("X-Agent-Epoch", s.epoch)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		return w
+	}
+	capable := server(&restartMock{inventoryMock{rows: rows, inspections: insp}})
+	plain := server(&inventoryMock{rows: rows, inspections: insp})
+	if !capable.InventoryRestartCountEnabled() || plain.InventoryRestartCountEnabled() {
+		t.Fatal("capability gating")
+	}
+
+	// A client that did not opt in gets byte-identical output, with or without a capable backend.
+	a, b := call(capable, `{"cursor":null,"limit":100}`), call(plain, `{"cursor":null,"limit":100}`)
+	if a.Code != 200 || strings.Contains(a.Body.String(), "restartCount") {
+		t.Fatal(a.Body.String())
+	}
+	var ea, eb struct {
+		Data struct{ Items json.RawMessage }
+	}
+	_ = json.Unmarshal(a.Body.Bytes(), &ea)
+	_ = json.Unmarshal(b.Body.Bytes(), &eb)
+	if !bytes.Equal(ea.Data.Items, eb.Data.Items) {
+		t.Fatal("default items differ")
+	}
+
+	w := call(capable, `{"cursor":null,"limit":100,"restartCount":true}`)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var got struct {
+		Data struct{ Items []map[string]any }
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &got)
+	if len(got.Data.Items) != 3 || got.Data.Items[0]["restartCount"] != float64(3) {
+		t.Fatal(w.Body.String())
+	}
+	if v, ok := got.Data.Items[1]["restartCount"]; !ok || v != nil {
+		t.Fatal("unavailable must be null, not zero or absent", w.Body.String())
+	}
+	if got.Data.Items[2]["restartCount"] != float64(0) {
+		t.Fatal("measured zero lost", w.Body.String())
+	}
+
+	for _, body := range []string{`{"cursor":null,"limit":100,"restartCount":false}`, `{"cursor":null,"limit":100,"restartCount":null}`, `{"cursor":null,"limit":100,"restartCount":1}`, `{"cursor":null,"limit":100,"restartCount":true,"x":1}`, `{"limit":100,"restartCount":true}`} {
+		if c := call(capable, body).Code; c != 400 {
+			t.Fatal(body, c)
+		}
+	}
+	if call(plain, `{"cursor":null,"limit":100,"restartCount":true}`).Code != 501 {
+		t.Fatal("opt-in without backend support must be unsupported")
+	}
+}
