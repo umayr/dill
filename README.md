@@ -1,5 +1,8 @@
 # Dill
 
+> Dill moved to [umayr/brine](https://github.com/umayr/brine/tree/main/dill). This
+> repository is kept for its releases up to v0.31.0.
+
 **Secrets:** services can mount [secret files that live on the target](docs/secrets.md). Central static-secret delivery uses the separate, explicitly provisioned [broker contract](docs/broker-secrets.md). The Alpha disposable profile and strict file-secret entrypoints were removed; see [retired entrypoints and retained protections](docs/retired-secret-entrypoints.md).
 
 See the [roadmap](ROADMAP.md) for the Dill/Brine vision, ownership boundaries,
@@ -267,7 +270,8 @@ cannot. A container block needs a `restore` command, run like `save` while the
 service is stopped:
 
 ```pkl
-restore = List("sh", "-c", "rm -rf /data/* && tar -xf /backups/$DILL_SNAPSHOT_ID -C /data")
+save = List("sh", "-c", "cd /backups && f=${DILL_SNAPSHOT_ID:?}.tar && tar -cf \"$f.tmp\" -C /data . && sha256sum < \"$f.tmp\" > \"$f.sha256\" && mv \"$f.tmp\" \"$f\"")
+restore = List("sh", "-c", "cd /backups && f=${DILL_SNAPSHOT_ID:?}.tar && sha256sum < \"$f\" | cmp -s - \"$f.sha256\" && find /data -mindepth 1 -delete && tar -xf \"$f\" -C /data")
 ```
 
 The current data is saved first, and the service runs on the image the snapshot
